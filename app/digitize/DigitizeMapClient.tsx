@@ -8,7 +8,7 @@ import { CampusData, LatLng } from '../../lib/types/map';
 import { ASTU_CAMPUS_BOUNDS } from '../../lib/constants/campusBounds';
 
 // Fix Leaflet icon paths in Next.js environment
-delete (L.Icon.Default.prototype as any)._getIconUrl;
+delete (L.Icon.Default.prototype as { _getIconUrl?: unknown })._getIconUrl;
 L.Icon.Default.mergeOptions({
   iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
   iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
@@ -51,7 +51,7 @@ export default function DigitizeMapClient({
   const currentPolyPositions: [number, number][] = currPolygon.map((p) => [p.lat, p.lng]);
 
   return (
-    <div className="w-full h-full min-h-[500px] rounded-lg overflow-hidden relative">
+    <div className="w-full h-full min-h-[250px] rounded-lg overflow-hidden relative">
       <MapContainer
         center={[meta.center.lat, meta.center.lng]}
         zoom={meta.zoom || ASTU_CAMPUS_BOUNDS.defaultZoom}

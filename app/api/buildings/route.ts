@@ -39,14 +39,14 @@ export async function GET(req: NextRequest) {
     // Filter by currently open status
     if (openNow) {
       buildings = buildings.filter((b) => {
-        const status = getFacilityOperatingStatus(b.details?.operatingHours);
-        return status.isOpen;
+        const status = getFacilityOperatingStatus(b);
+        return ['open', 'open_24_7', 'closing_soon'].includes(status.status);
       });
     }
 
     // Attach brief status to each building
     const results = buildings.map((b) => {
-      const status = getFacilityOperatingStatus(b.details?.operatingHours);
+      const status = getFacilityOperatingStatus(b);
       return {
         id: b.id,
         code: b.code,
@@ -57,7 +57,7 @@ export async function GET(req: NextRequest) {
         entranceNodeId: b.entranceNodeId,
         department: b.details?.department,
         hours: b.details?.hours,
-        isOpen: status.isOpen,
+        isOpen: ['open', 'open_24_7', 'closing_soon'].includes(status.status),
         roomCount: b.rooms?.length || 0,
         images: b.details?.images || [],
       };

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { MapPin, DoorOpen } from 'lucide-react';
 import { CampusData, Building, Room, PathNode } from '../lib/types/map';
 import { searchCampus, SearchResult } from '../lib/utils/search';
@@ -24,15 +24,7 @@ export default function SearchBox({
 }: SearchBoxProps) {
   const [activeField, setActiveField] = useState<'start' | 'dest' | null>(null);
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<SearchResult[]>([]);
-
-  useEffect(() => {
-    if (!query.trim()) {
-      setResults([]);
-    } else {
-      setResults(searchCampus(query, campusData));
-    }
-  }, [query, campusData]);
+  const results = query.trim() ? searchCampus(query, campusData) : [];
 
   const handleSelectBuilding = (res: SearchResult) => {
     if (activeField === 'dest') {

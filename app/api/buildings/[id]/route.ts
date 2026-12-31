@@ -51,7 +51,7 @@ export async function GET(
     );
 
     // Compute live operating status
-    const operatingStatus = getFacilityOperatingStatus(building.details?.operatingHours);
+    const operatingStatus = getFacilityOperatingStatus(building);
 
     // Group rooms by floor
     const roomsByFloor = (building.rooms || []).reduce<Record<number, typeof building.rooms>>((acc, room) => {

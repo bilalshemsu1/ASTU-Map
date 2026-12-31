@@ -35,10 +35,10 @@ export async function POST(request: Request) {
       success: true,
       message: 'Campus data updated successfully across files!',
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Error saving campus data:', error);
     return NextResponse.json(
-      { success: false, error: error?.message || 'Failed to save campus data.' },
+      { success: false, error: error instanceof Error ? error.message : 'Failed to save campus data.' },
       { status: 500 }
     );
   }

@@ -1,14 +1,14 @@
-import { PathNode, RouteResult, RouteStep, LatLng, CampusData } from '../types/map';
+import { PathNode, RouteResult, LatLng, CampusData } from '../types/map';
 import { calculateHaversineDistance, findShortestPath, isGenericLabel, RoutingOptions } from './graph';
 
-export async function fetchRealWalkingRoute(
+export function calculateWalkingRoute(
   start: LatLng,
   target: LatLng,
   startNodeId: string,
   targetNodeId: string,
   campusData: CampusData,
   options?: RoutingOptions
-): Promise<RouteResult> {
+): RouteResult | null {
   // Helper to find closest node to a given coordinate
   const findClosestNode = (coord: LatLng, filterRoadOnly = false): PathNode => {
     let closestNode = campusData.nodes[0];
@@ -25,26 +25,17 @@ export async function fetchRealWalkingRoute(
   };
 
   // Determine starting graph node: use explicit node if valid, or snap to nearest connected road/walkway node
-  let actualStartNode =
+  const actualStartNode =
     (startNodeId && campusData.nodes.find((n) => n.id === startNodeId)) ||
     findClosestNode(start, true);
 
   // Determine target graph node: use explicit building entrance node if valid, or snap to nearest road node
-  let actualTargetNode =
+  const actualTargetNode =
     (targetNodeId && campusData.nodes.find((n) => n.id === targetNodeId)) ||
     findClosestNode(target, false);
 
   // 1. Primary ASTU Internal Campus Graph Route via Dijkstra
-  let localResult = findShortestPath(actualStartNode.id, actualTargetNode.id, campusData, options);
-
-  // 2. If entrance nodes were disconnected, snap both to the nearest road network nodes (r_*)
-  if (!localResult || localResult.path.length === 0) {
-    const startRoadNode = findClosestNode(start, true);
-    const targetRoadNode = findClosestNode(target, true);
-    actualStartNode = startRoadNode;
-    actualTargetNode = targetRoadNode;
-    localResult = findShortestPath(startRoadNode.id, targetRoadNode.id, campusData, options);
-  }
+  const localResult = findShortestPath(actualStartNode.id, actualTargetNode.id, campusData, options);
 
   // 3. Connect User Start & Target to the Road Network
   if (localResult && localResult.path.length > 0) {
@@ -108,46 +99,10 @@ export async function fetchRealWalkingRoute(
     return localResult;
   }
 
-  // 4. Fallback: Always snap to the nearest road network rather than cutting a straight line across campus
-  const snapStart = findClosestNode(start, true);
-  const snapTarget = findClosestNode(target, true);
-  const roadSegmentDist = Math.round(calculateHaversineDistance(snapStart, snapTarget));
-  const distStartToRoad = Math.round(calculateHaversineDistance(start, snapStart));
-  const distRoadToTarget = Math.round(calculateHaversineDistance(snapTarget, target));
-  const totalMeters = distStartToRoad + roadSegmentDist + distRoadToTarget;
+  // Never draw a walking route across disconnected paths.
+  return null;
+}
 
-  const connectedRoadPath: PathNode[] = [
-    { id: 'user_start', lat: start.lat, lng: start.lng, label: 'Start Point' },
-    snapStart,
-    snapTarget,
-    { id: 'user_target', lat: target.lat, lng: target.lng, label: 'Destination' },
-  ].filter((v, i, a) => i === 0 || v.id !== a[i - 1].id);
-
-  const fallbackSteps: RouteStep[] = [
-    {
-      instruction: `Walk ${distStartToRoad}m to nearest road (${snapStart.label || 'campus walkway'})`,
-      distanceMeters: distStartToRoad,
-      fromNode: connectedRoadPath[0],
-      toNode: snapStart,
-    },
-    {
-      instruction: `Follow campus road network towards ${snapTarget.label || 'destination area'}`,
-      distanceMeters: roadSegmentDist,
-      fromNode: snapStart,
-      toNode: snapTarget,
-    },
-    {
-      instruction: `Arrive at destination`,
-      distanceMeters: distRoadToTarget,
-      fromNode: snapTarget,
-      toNode: connectedRoadPath[connectedRoadPath.length - 1],
-    },
-  ];
-
-  return {
-    path: connectedRoadPath,
-    totalDistanceMeters: totalMeters,
-    estimatedTimeMinutes: Math.max(1, Math.ceil(totalMeters / 80)),
-    steps: fallbackSteps,
-  };
+export async function fetchRealWalkingRoute(...args: Parameters<typeof calculateWalkingRoute>) {
+  return calculateWalkingRoute(...args);
 }

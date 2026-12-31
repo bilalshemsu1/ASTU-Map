@@ -1,3 +1,5 @@
+Use the $forma skill by default for UI/UX design, frontend implementation, and visual reviews in this project.
+
 <!-- BEGIN:nextjs-agent-rules -->
 
 ## This is NOT the Next.js you know

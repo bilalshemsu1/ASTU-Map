@@ -1,47 +1,25 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { MapContainer, TileLayer, Polyline, Marker, Popup, Circle, CircleMarker, useMap, useMapEvents } from 'react-leaflet';
+import { MapContainer, TileLayer, Polyline, Marker, Popup, Circle, CircleMarker, useMap } from 'react-leaflet';
 import L from 'leaflet';
-import { Plus, Minus, Copy, Check, MapPin, Compass, LocateFixed, Info } from 'lucide-react';
+import { Compass, LocateFixed, Info } from 'lucide-react';
 import { CampusData, Building, RouteResult, PathNode, LatLng } from '../lib/types/map';
 import { ASTU_CAMPUS_BOUNDS } from '../lib/constants/campusBounds';
 
-const googleMarkerIcon = L.icon({
-  iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-red.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
-  iconSize: [19, 31],
-  iconAnchor: [9.5, 31],
-  popupAnchor: [1, -28],
-  shadowSize: [31, 31],
-});
-
-const clickedPinIcon = L.icon({
-  iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-violet.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
-  iconSize: [28, 45],
-  iconAnchor: [14, 45],
-  popupAnchor: [1, -38],
-  shadowSize: [41, 41],
-});
-
-const startPinIcon = L.icon({
-  iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-green.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
-  iconSize: [19, 31],
-  iconAnchor: [9.5, 31],
-  popupAnchor: [1, -28],
-  shadowSize: [31, 31],
-});
-
-const userLivePinIcon = L.icon({
-  iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-blue.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
-  iconSize: [28, 45],
-  iconAnchor: [14, 45],
-  popupAnchor: [1, -38],
-  shadowSize: [41, 41],
-});
+// Render pins locally so the start and destination survive a tile outage.
+function campusPin(kind: 'destination' | 'start' | 'location') {
+  return L.divIcon({
+    className: 'campus-pin ' + kind,
+    html: '<span></span>',
+    iconSize: [26, 34],
+    iconAnchor: [13, 34],
+    popupAnchor: [0, -32],
+  });
+}
+const googleMarkerIcon = campusPin('destination');
+const startPinIcon = campusPin('start');
+const userLivePinIcon = campusPin('location');
 
 // Google Maps-style navigation puck with pulsating halo and direction heading arrow
 const createNavigationPuckIcon = (heading?: number | null) => {
@@ -66,7 +44,7 @@ const createNavigationPuckIcon = (heading?: number | null) => {
   });
 };
 
-const getShortBuildingName = (name: string, code: string): string => {
+const getShortBuildingName = (name: string): string => {
   const clean = name
     .replace(/^ASTU\s+/i, '')
     .replace(/,\s*Adama.*$/i, '')
@@ -90,6 +68,7 @@ const getShortBuildingName = (name: string, code: string): string => {
     'Adama University ICT': 'ICT Hall',
     'East Campus Block': 'East Campus Block',
     'Central Library': 'Central Library',
+    'Campus Technology Block 1': 'Tech Block 1',
     'Students Cafe': 'Students Cafe',
     'MAIN GATE': 'Main Gate',
     'Stadium': 'Stadium',
@@ -107,14 +86,15 @@ const getShortBuildingName = (name: string, code: string): string => {
   return clean;
 };
 
-const createBuildingLabelIcon = (building: Building, isSelected: boolean) => {
-  const shortName = getShortBuildingName(building.name, building.code);
-  const offsetClass = isSelected ? '-translate-y-10' : '-translate-y-1/2';
+const createBuildingLabelIcon = (building: Building, isSelected: boolean, atWaypoint: boolean) => {
+  const shortName = getShortBuildingName(building.name)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  const offsetClass = isSelected ? '-translate-y-14' : atWaypoint ? 'translate-y-4' : '-translate-y-1/2';
 
   return L.divIcon({
     className: 'astu-building-label-marker',
     html: `
-      <div class="pointer-events-auto cursor-pointer group -translate-x-1/2 ${offsetClass} select-none">
+      <div class="pointer-events-auto cursor-pointer group w-max -translate-x-1/2 ${offsetClass} select-none">
         <span class="google-map-label-text ${isSelected ? 'is-selected' : ''}">
           ${shortName}
         </span>
@@ -143,18 +123,39 @@ interface GoogleMapCanvasClientProps {
   zoomOutTrigger?: number;
 }
 
-function MapClickHandler({
-  onMapClick,
-}: {
-  onMapClick: (coords: { lat: number; lng: number }) => void;
-}) {
-  useMapEvents({
-    click: (e) => {
-      onMapClick({
-        lat: Number(e.latlng.lat.toFixed(6)),
-        lng: Number(e.latlng.lng.toFixed(6)),
+// Leaflet positions labels outside React. Measure after zooming so short names
+// stay readable and the selected building always wins a collision.
+function LabelLayout() {
+  const map = useMap();
+  useEffect(() => {
+    let frame = 0;
+    function schedule() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const markers = Array.from(map.getContainer().querySelectorAll<HTMLElement>('.astu-building-label-marker'));
+        const labels = markers.flatMap(marker => {
+          const text = marker.querySelector<HTMLElement>('.google-map-label-text');
+          return text ? [{marker, rect: text.getBoundingClientRect(), selected: text.classList.contains('is-selected')}] : [];
+        });
+        const viewport = map.getContainer().getBoundingClientRect();
+        const used = Array.from(document.querySelectorAll('.map-tools, .campus-place, .campus-route, .walk-guide, .directory-search, .campus-categories, .campus-index, .category-results, .astu-nav-puck-marker > div'),
+          element => element.getBoundingClientRect()).filter(rect => rect.width > 0);
+        for (const {marker, rect} of labels.sort((a,b) => Number(b.selected) - Number(a.selected))) {
+          const clipped = rect.left < viewport.left || rect.right > viewport.right ||
+            rect.top < viewport.top || rect.bottom > viewport.bottom;
+          const overlaps = clipped || used.some(r => r.left < rect.right + 6 && r.right + 6 > rect.left &&
+            r.top < rect.bottom + 4 && r.bottom + 4 > rect.top);
+          marker.style.visibility = overlaps ? 'hidden' : 'visible';
+          if (!overlaps) used.push(rect);
+        }
       });
-    },
+    }
+    schedule();
+    map.on('zoomend moveend resize', schedule);
+    return () => {
+      map.off('zoomend moveend resize', schedule);
+      cancelAnimationFrame(frame);
+    };
   });
   return null;
 }
@@ -166,7 +167,9 @@ function MapController({
   isNavigating,
   zoomInTrigger,
   zoomOutTrigger,
+  preview,
 }: {
+  preview: RouteResult | null;
   center: [number, number];
   zoom: number;
   recenterTrigger?: number;
@@ -175,6 +178,7 @@ function MapController({
   zoomOutTrigger?: number;
 }) {
   const map = useMap();
+  const [latitude, longitude] = center;
 
   useEffect(() => {
     if (!map) return;
@@ -191,34 +195,40 @@ function MapController({
   }, [zoomOutTrigger, map]);
 
   useEffect(() => {
-    if (!map) return;
-
-    if (isNavigating) {
-      // During active turn-by-turn or simulation walk:
-      // Use smooth panTo with no CSS 3D transform accumulation to prevent SVG route line drift
-      map.panTo(center, { animate: true, duration: 0.25, easeLinearity: 0.8 });
-      return;
-    }
-
-    let timer: NodeJS.Timeout;
-    map.whenReady(() => {
-      timer = setTimeout(() => {
-        try {
-          const container = map.getContainer();
-          const pane = map.getPane('mapPane');
-          if (container && pane && (pane as unknown as { _leaflet_pos?: unknown })._leaflet_pos !== undefined) {
-            map.flyTo(center, zoom, { duration: 0.8 });
-          } else {
-            map.setView(center, zoom, { animate: false });
-          }
-        } catch (e) {
-          // Safe fallback
-        }
-      }, 50);
-    });
-
-    return () => clearTimeout(timer);
-  }, [center[0], center[1], zoom, recenterTrigger, isNavigating, map]);
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const frameMap = () => {
+      map.invalidateSize({ pan: false });
+      const wide = window.innerWidth >= 768;
+      const panel = document.querySelector('.campus-directory')?.getBoundingClientRect().right ?? 0;
+      if (preview && !isNavigating) {
+        // MapContainer options are immutable after mount. Reserve space for both sheets.
+        map.setMinZoom(13);
+        map.setMaxBounds(L.latLngBounds(ASTU_CAMPUS_BOUNDS.leafletBounds).pad(1));
+        const inset = (selector: string) => document.querySelector(selector)?.getBoundingClientRect().height ?? 0;
+        map.fitBounds(preview.path.map(n => [n.lat, n.lng] as [number, number]), {
+          animate: false, maxZoom: 19,
+          paddingTopLeft: wide ? [panel + 62, 72] : [62, inset('.campus-directory') + 76],
+          paddingBottomRight: [78, wide ? 48 : inset('.campus-route') + 40],
+        });
+      } else {
+        map.setMaxBounds(ASTU_CAMPUS_BOUNDS.leafletBounds);
+        const offset = wide && !isNavigating && document.querySelector('.campus-place') ? panel / 2 : 0;
+        const focus = L.latLng(latitude, longitude);
+        const guidance = document.querySelector('.walk-guide')?.getBoundingClientRect();
+        const lift = guidance && !wide ? (window.innerHeight - guidance.top) / 2 : 0;
+        const target = map.unproject(map.project(focus, zoom).add([-offset, lift]), zoom);
+        const animate = !reduced && isNavigating && map.getZoom() === zoom && map.getBounds().contains(target);
+        // Restore the campus zoom limit after positioning. Raising it first
+        // can start a competing Leaflet zoom when exiting the route preview.
+        map.setView(target, zoom, { animate });
+        map.setMinZoom(ASTU_CAMPUS_BOUNDS.minZoom);
+      }
+    };
+    frameMap();
+    const observer = new ResizeObserver(frameMap);
+    observer.observe(map.getContainer());
+    return () => observer.disconnect();
+  }, [latitude, longitude, zoom, recenterTrigger, isNavigating, map, preview]);
 
   return null;
 }
@@ -242,6 +252,17 @@ export default function GoogleMapCanvasClient({
   zoomOutTrigger,
 }: GoogleMapCanvasClientProps) {
   const { meta, buildings, nodes } = campusData;
+  const [tilesLoading, setTilesLoading] = useState(true);
+  const [tilesMissing, setTilesMissing] = useState(false);
+  const [tileAttempt, setTileAttempt] = useState(0);
+  const paths = React.useMemo(() => {
+    const points = new Map(nodes.map(n => [n.id, L.latLng(n.lat, n.lng)]));
+    return campusData.edges.flatMap(e => {
+      const from = points.get(e.source);
+      const to = points.get(e.target);
+      return from && to ? [[from, to]] : [];
+    });
+  }, [campusData, nodes]);
 
   const isBuildingTarget = (b: Building) => {
     if (selectedBuilding && selectedBuilding.id === b.id) return true;
@@ -260,10 +281,6 @@ export default function GoogleMapCanvasClient({
     : [meta.center.lat, meta.center.lng];
 
   const mapZoom = isNavigating ? 19 : currentNavNode ? 19 : selectedBuilding ? 18 : liveUserLocation ? 18 : meta.zoom || 17;
-
-  const handleMapClick = (coords: { lat: number; lng: number }) => {
-    // Map click handler for user interaction
-  };
 
   const routePositions: [number, number][] = routeResult
     ? routeResult.path.map((n) => [n.lat, n.lng])
@@ -290,11 +307,12 @@ export default function GoogleMapCanvasClient({
         maxBounds={ASTU_CAMPUS_BOUNDS.leafletBounds}
         maxBoundsViscosity={ASTU_CAMPUS_BOUNDS.maxBoundsViscosity}
         zoomControl={false}
+        zoomAnimation={false}
         attributionControl={false}
-        preferCanvas={true}
         className="w-full h-full"
       >
         <MapController
+          preview={routeResult}
           center={mapCenter}
           zoom={mapZoom}
           recenterTrigger={recenterTrigger}
@@ -302,10 +320,21 @@ export default function GoogleMapCanvasClient({
           zoomInTrigger={zoomInTrigger}
           zoomOutTrigger={zoomOutTrigger}
         />
-        <MapClickHandler onMapClick={handleMapClick} />
+        <LabelLayout />
 
         {/* Google Maps High-Resolution Hybrid Satellite Tiles */}
         <TileLayer
+          key={mapType + tileAttempt}
+          eventHandlers={{
+            loading: () => setTilesLoading(true),
+            tileerror: () => setTilesMissing(true),
+            load: event => {
+              setTilesLoading(false);
+              const layer = event.target as L.TileLayer;
+              const images = layer.getContainer()?.querySelectorAll('img');
+              if (images?.length && Array.from(images).every(image => image.naturalWidth)) setTilesMissing(false);
+            },
+          }}
           url={getTileUrl()}
           subdomains={mapType === 'satellite' ? ['0', '1', '2', '3'] : ['a', 'b', 'c', 'd']}
           tileSize={256}
@@ -314,16 +343,21 @@ export default function GoogleMapCanvasClient({
           maxNativeZoom={mapType === 'satellite' ? 20 : 19}
         />
 
+        {(tilesLoading || tilesMissing) && <Polyline positions={paths} interactive={false} pathOptions={{color: '#a5b7c9', weight: 2, opacity: 0.75}} />}
         {/* Building Labels & Location Pins */}
         {buildings.map((b) => {
           const isSelected = isBuildingTarget(b);
+          if (routeResult && !isNavigating && !isSelected && b.entranceNodeId !== startNodeId) return null;
+          const entrance = isSelected && routeResult && nodes.find(n => n.id === b.entranceNodeId);
+          const point = entrance || b.center;
 
           return (
             <React.Fragment key={b.id}>
               {/* Clean Google Maps-Style Building Name Label */}
               <Marker
-                position={[b.center.lat, b.center.lng]}
-                icon={createBuildingLabelIcon(b, isSelected)}
+                position={[point.lat, point.lng]}
+                title={b.name}
+                icon={createBuildingLabelIcon(b, isSelected, currentNavNode?.id === b.entranceNodeId)}
                 zIndexOffset={isSelected ? 500 : 100}
                 eventHandlers={{
                   click: () => onSelectBuilding(b),
@@ -333,8 +367,8 @@ export default function GoogleMapCanvasClient({
               {/* Red Location Pin ONLY for the searched / selected building */}
               {isSelected && (
                 <Marker
-                  position={[b.center.lat, b.center.lng]}
-                  icon={googleMarkerIcon}
+                  position={[point.lat, point.lng]}
+                  title={b.name} icon={googleMarkerIcon}
                   zIndexOffset={1000}
                   eventHandlers={{
                     click: () => onSelectBuilding(b),
@@ -418,7 +452,7 @@ export default function GoogleMapCanvasClient({
 
         {/* Start Location Marker (when live location is not active) */}
         {startNode && !currentNavNode && !liveUserLocation && (
-          <Marker position={[startNode.lat, startNode.lng]} icon={startPinIcon}>
+          <Marker position={[startNode.lat, startNode.lng]} title="Starting point" icon={startPinIcon}>
             <Popup>
               <div className="text-xs font-semibold text-emerald-700">
                 Start: {startNode.label || 'Start Location'}
@@ -467,9 +501,9 @@ export default function GoogleMapCanvasClient({
             <Polyline
               positions={routePositions}
               pathOptions={{
-                color: '#1a73e8',
-                weight: 12,
-                opacity: 0.35,
+                color: '#ffffff',
+                weight: 10,
+                opacity: 0.94,
                 lineCap: 'round',
                 lineJoin: 'round',
               }}
@@ -477,8 +511,8 @@ export default function GoogleMapCanvasClient({
             <Polyline
               positions={routePositions}
               pathOptions={{
-                color: '#2563eb',
-                weight: 7,
+                color: '#155eef',
+                weight: 6,
                 opacity: 0.98,
                 lineCap: 'round',
                 lineJoin: 'round',
@@ -487,6 +521,10 @@ export default function GoogleMapCanvasClient({
           </>
         )}
       </MapContainer>
+      {tilesMissing && (
+        <button className="absolute z-[700] top-1/2 right-20 bg-slate-900 text-white px-3 py-3 rounded-lg text-sm"
+          onClick={() => { setTilesMissing(false); setTilesLoading(true); setTileAttempt(n => n + 1); }}>Map imagery missing. Retry</button>
+      )}
     </div>
   );
 }

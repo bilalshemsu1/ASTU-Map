@@ -66,7 +66,7 @@ export async function GET(req: NextRequest) {
 
         const distanceMeters = Math.round(calculateHaversineDistance(userCoord, destinationPoint));
         const estimatedMinutes = Math.max(1, Math.round((distanceMeters / 1.35) / 60));
-        const status = getFacilityOperatingStatus(b.details?.operatingHours);
+        const status = getFacilityOperatingStatus(b);
 
         return {
           building: {
@@ -77,7 +77,7 @@ export async function GET(req: NextRequest) {
             department: b.details?.department,
             center: b.center,
             entrance: destinationPoint,
-            isOpen: status.isOpen,
+            isOpen: ['open', 'open_24_7', 'closing_soon'].includes(status.status),
           },
           distanceMeters,
           distanceFormatted: formatDistance(distanceMeters),

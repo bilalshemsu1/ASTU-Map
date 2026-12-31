@@ -10,7 +10,7 @@ const GoogleMapCanvasClient = dynamic(() => import('./GoogleMapCanvasClient'), {
     <div className="w-full h-full bg-slate-100 flex items-center justify-center text-slate-500 text-sm">
       <div className="flex items-center gap-2">
         <div className="w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
-        <span>Loading Google Maps...</span>
+        <span>Loading campus map...</span>
       </div>
     </div>
   ),

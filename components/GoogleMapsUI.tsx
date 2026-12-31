@@ -1,12 +1,11 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import Image from 'next/image';
+import React, { useState, useEffect, useMemo, useRef, useLayoutEffect, useCallback } from 'react';
 import {
   Search,
   Navigation,
   Footprints,
-  Car,
-  Bike,
   LocateFixed,
   ArrowUpDown,
   ChevronUp,
@@ -16,7 +15,6 @@ import {
   X,
   DoorOpen,
   MapPin,
-  ListOrdered,
   CheckCircle2,
   CornerUpRight,
   Clock,
@@ -24,17 +22,12 @@ import {
   Phone,
   Globe,
   Building2,
-  Check,
-  User,
-  Users,
-  Wrench,
   Layers,
   Loader2,
   Share2,
   Sparkles,
   Play,
   Pause,
-  FastForward,
   RotateCcw,
   Volume2,
   VolumeX,
@@ -49,13 +42,14 @@ import {
   QrCode,
 } from 'lucide-react';
 import { CampusData, Building, Room, PathNode, RouteResult, LatLng } from '../lib/types/map';
-import { getFacilityOperatingStatus, formatTime12h, OperatingHoursStatus } from '../lib/utils/operatingHours';
+import { getFacilityOperatingStatus } from '../lib/utils/operatingHours';
 import { searchCampus, SearchResult } from '../lib/utils/search';
-import { fetchRealWalkingRoute } from '../lib/utils/routing';
+import { isGenericLabel } from '../lib/utils/graph';
+import { calculateWalkingRoute, fetchRealWalkingRoute } from '../lib/utils/routing';
 import { calculateHaversineDistance, calculateBearing, formatDistance, formatTime } from '../lib/utils/graph';
 import GoogleMapCanvas from './GoogleMapCanvas';
 import AIAssistantModal from './AIAssistantModal';
-import CampusShareModal from './CampusShareModal';
+import CampusShareModal, { type ShareTarget } from './CampusShareModal';
 
 interface GoogleMapsUIProps {
   campusData: CampusData;
@@ -80,11 +74,12 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   const [activeNodeIndex, setActiveNodeIndex] = useState<number>(0);
   const [isStepsExpanded, setIsStepsExpanded] = useState<boolean>(false);
   const [isAIAssistantOpen, setIsAIAssistantOpen] = useState<boolean>(false);
+  const [browseOpen, setBrowseOpen] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
   const [isAccessibleMode, setIsAccessibleMode] = useState<boolean>(false);
 
   // Selected Place Inspection State & Collapsible Bottom Sheet Mode
-  const [selectedPlace, setSelectedPlace] = useState<Building | null>(null);
+  const [selectedPlace, updateSelectedPlace] = useState<Building | null>(null);
   const [activeImageIndex, setActiveImageIndex] = useState<number>(0);
   const [isPlaceSheetExpanded, setIsPlaceSheetExpanded] = useState<boolean>(false);
   const [activeFloorFilter, setActiveFloorFilter] = useState<number | 'all'>('all');
@@ -92,81 +87,35 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   const [heroImageError, setHeroImageError] = useState<boolean>(false);
 
   // Reset image index & collapse place sheet when selected place changes
-  useEffect(() => {
+  const setSelectedPlace = (place: Building | null) => {
+    updateSelectedPlace(place);
+    if (place) { setSelectedCategory(null); setBrowseOpen(false); }
     setActiveImageIndex(0);
     setIsPlaceSheetExpanded(false);
     setActiveFloorFilter('all');
     setRoomSearchQuery('');
     setHeroImageError(false);
-  }, [selectedPlace]);
+  };
 
   // Built-in QR Code & Location Sharing Modal State
-  const [shareTarget, setShareTarget] = useState<{
-    building?: Building | null;
-    room?: Room | null;
-    routeResult?: RouteResult | null;
-    startLabel?: string;
-    destLabel?: string;
-  } | null>(null);
-
-  // Handle URL Location Deep Linking (?place=building_id&room=room_id)
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const placeId = params.get('place') || params.get('building');
-    const roomId = params.get('room');
-    if (placeId) {
-      const targetBuilding = campusData.buildings.find(
-        (b) =>
-          b.id.toLowerCase() === placeId.toLowerCase() ||
-          b.code.toLowerCase() === placeId.toLowerCase()
-      );
-      if (targetBuilding) {
-        setSelectedPlace(targetBuilding);
-        setRecenterTrigger((prev) => prev + 1);
-        if (roomId && targetBuilding.rooms) {
-          const targetRoom = targetBuilding.rooms.find(
-            (r) => r.id.toLowerCase() === roomId.toLowerCase()
-          );
-          if (targetRoom) {
-            setActiveFloorFilter(targetRoom.floor ?? 'all');
-            setLocationToast(`Viewing ${targetRoom.name} (${targetBuilding.code})`);
-            setTimeout(() => setLocationToast(null), 4000);
-            return;
-          }
-        }
-        setLocationToast(`Loaded shared location: ${targetBuilding.name}`);
-        setTimeout(() => setLocationToast(null), 4000);
-      }
-    }
-  }, [campusData]);
-
-  // Share Place Handler opens built-in interactive QR & sharing modal
-  const handleSharePlace = (building: Building, room?: Room) => {
-    setShareTarget({ building, room });
-  };
-
-  // Share Route Handler opens built-in interactive QR modal with active directions
-  const handleShareRoute = () => {
-    if (routeResult) {
-      setShareTarget({
-        building: selectedPlace,
-        routeResult,
-        startLabel,
-        destLabel,
-      });
-    }
-  };
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
 
   // Search state
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const searchResults = useMemo(() => searchQuery.trim() ? searchCampus(searchQuery, campusData) : [], [searchQuery, campusData]);
+  const originChoices = useMemo(() => campusData.nodes.filter(n => !isGenericLabel(n.label)).sort((a,b) => {
+    const rank = (n: PathNode) => n.id === 'n_main_gate' ? 0 : n.id === 'n_oda_gate' ? 1 : 2;
+    return rank(a) - rank(b);
+  }), [campusData]);
+  const [choiceIndex, setChoiceIndex] = useState(-1);
+  const originField = useRef<HTMLInputElement>(null);
+  const destinationField = useRef<HTMLInputElement>(null);
   const [activeInput, setActiveInput] = useState<'search' | 'start' | 'dest' | null>(null);
 
   // Routing State
   const mainGateNode = campusData.nodes.find((n) => n.id === 'n_main_gate') || campusData.nodes[0];
   const [startNodeId, setStartNodeId] = useState<string>(mainGateNode.id);
-  const [startLabel, setStartLabel] = useState<string>('ASTU MAIN GATE');
+  const [startLabel, setStartLabel] = useState('');
   const [startCoords, setStartCoords] = useState<LatLng>({
     lat: mainGateNode.lat,
     lng: mainGateNode.lng,
@@ -177,8 +126,8 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   const [destLabel, setDestLabel] = useState<string>('');
 
   // Real Computed Route Result State
-  const [routeResult, setRouteResult] = useState<RouteResult | null>(null);
-  const [isLoadingRoute, setIsLoadingRoute] = useState<boolean>(false);
+  const [activeRoute, setRouteResult] = useState<RouteResult | null>(null);
+
 
   // GPS Location State, Recenter Trigger & Feedback
   const [isLocating, setIsLocating] = useState<boolean>(false);
@@ -192,6 +141,50 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   const [zoomOutTrigger, setZoomOutTrigger] = useState<number>(0);
   const [locationToast, setLocationToast] = useState<string | null>(null);
 
+  // Handle URL Location Deep Linking (?place=building_id&room=room_id)
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      const params = new URLSearchParams(window.location.search);
+      const place = params.get('place') || params.get('building') || params.get('dest');
+      if (!place) return;
+      const matches = (name?: string) => name?.toLowerCase() === place.toLowerCase();
+      const building = campusData.buildings.find(b => matches(b.id) || matches(b.code) || matches(b.name));
+      const destination = building ?? campusData.buildings.find(b => place.startsWith(b.code + ' '));
+      if (!destination) {
+        setLocationToast('Place unavailable. Search for a building instead.');
+        setTimeout(() => setLocationToast(null), 4000);
+        return;
+      }
+      const room = destination.rooms?.find(r => r.id === params.get('room') || place.endsWith(' ' + r.name));
+      const start = params.get('start');
+      if (start) {
+        const originBuilding = campusData.buildings.find(b => b.name === start || b.code === start);
+        const origin = campusData.nodes.find(n => n.id === start || n.label === start || n.id === originBuilding?.entranceNodeId);
+        setDestBuilding(destination);
+        setDestRoom(room);
+        setDestLabel(room ? destination.code + ' / ' + room.name : destination.name);
+        setIsDirectionsMode(true);
+        setIsAccessibleMode(params.get('avoidStairs') === '1');
+        if (origin) {
+          setStartCoords({lat: origin.lat, lng: origin.lng});
+          setStartNodeId(origin.id);
+          setStartLabel(originBuilding?.name || origin.label || origin.id);
+        } else {
+          setActiveInput('start');
+        }
+      } else {
+        setSelectedPlace(destination);
+        setIsPlaceSheetExpanded(true);
+        if (room) {
+          setActiveFloorFilter(room.floor ?? 0);
+          setRoomSearchQuery(room.name);
+        }
+      }
+      setRecenterTrigger(prev => prev + 1);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [campusData]);
+
   // Live Walk Simulation State
   const [isSimulating, setIsSimulating] = useState<boolean>(false);
   const [isSimulationPaused, setIsSimulationPaused] = useState<boolean>(false);
@@ -204,10 +197,9 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   const simStateRef = useRef<{ segmentIdx: number; t: number }>({ segmentIdx: 0, t: 0 });
   const prevGpsCoordsRef = useRef<LatLng | null>(null);
   const isRecalculatingRef = useRef<boolean>(false);
-  const lastSpokenIndexRef = useRef<number | null>(null);
 
   // Spoken voice guidance helper using Web Speech API
-  const speakInstruction = (text: string) => {
+  const speakInstruction = useCallback((text: string) => {
     if (!isVoiceGuidance || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     try {
       window.speechSynthesis.cancel();
@@ -224,7 +216,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
     } catch {
       // Audio speech graceful fallback
     }
-  };
+  }, [isVoiceGuidance]);
 
   // Stop simulated walk
   const stopSimulation = () => {
@@ -236,37 +228,40 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
     setIsSimulationPaused(false);
   };
 
-  // Fetch Real Foot Walking Route
-  useEffect(() => {
-    if (!isDirectionsMode || !destBuilding) {
-      setRouteResult(null);
-      return;
-    }
 
-    const startPos = startCoords;
-    const destPos = destBuilding.center;
-
-    let isMounted = true;
-    setIsLoadingRoute(true);
-
-    fetchRealWalkingRoute(
-      startPos,
-      destPos,
-      startNodeId,
-      destBuilding.entranceNodeId,
-      campusData,
-      { wheelchairAccessible: isAccessibleMode }
-    ).then((res) => {
-      if (isMounted) {
-        setRouteResult(res);
-        setIsLoadingRoute(false);
-      }
+  const picking = activeInput === 'start' || activeInput === 'dest';
+  const ready = !!startLabel && !picking && !isLocating;
+  const preview = useMemo(() => {
+    if (!ready || !isDirectionsMode || !destBuilding || isNavigating) return null;
+    const entrance = campusData.nodes.find(n => n.id === destBuilding.entranceNodeId);
+    return calculateWalkingRoute(startCoords, entrance ?? destBuilding.center, startNodeId,
+      destBuilding.entranceNodeId, campusData, { wheelchairAccessible: isAccessibleMode });
+  }, [ready, isDirectionsMode, destBuilding, isNavigating, campusData, startCoords, startNodeId, isAccessibleMode]);
+  const routeResult = isNavigating ? activeRoute : preview?.steps.length ? preview : null;
+  const handleShareRoute = () => {
+    if (!destBuilding || !routeResult) return;
+    const origin = campusData.nodes.find(n => n.id === startNodeId);
+    const fixedOrigin = origin && !isLiveTracking && !liveUserLocation &&
+      !startLabel.startsWith('My Live Location') && !startLabel.startsWith('Custom Position');
+    setShareTarget({
+      building: destBuilding,
+      room: destRoom,
+      route: {
+        originId: fixedOrigin ? origin.id : undefined,
+        originName: fixedOrigin ? startLabel : undefined,
+        avoidStairs: isAccessibleMode,
+      },
     });
+  };
 
-    return () => {
-      isMounted = false;
-    };
-  }, [isDirectionsMode, startCoords, startNodeId, destBuilding, campusData, isAccessibleMode]);
+  const navigation = useRef({ isNavigating, routeResult, activeNodeIndex, destBuilding, isAccessibleMode, speakInstruction });
+  useLayoutEffect(() => {
+    navigation.current = { isNavigating, routeResult, activeNodeIndex, destBuilding, isAccessibleMode, speakInstruction };
+  });
+  useEffect(() => {
+    if (activeInput === 'start') originField.current?.focus();
+    if (activeInput === 'dest') destinationField.current?.focus();
+  }, [activeInput]);
 
   const stopLiveLocationTracking = (silent = false) => {
     if (locationWatchIdRef.current !== null && typeof navigator !== 'undefined') {
@@ -337,6 +332,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
     // If already tracking, tap re-centers map camera on live position
     if (locationWatchIdRef.current !== null && liveUserLocation) {
       setRecenterTrigger((prev) => prev + 1);
+      if (activeInput === 'start') { setChoiceIndex(-1); setActiveInput(null); }
       setLocationToast('Centered on your live GPS position');
       setTimeout(() => setLocationToast(null), 2500);
       return;
@@ -352,6 +348,10 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
 
     locationWatchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
+        const { isNavigating, routeResult, activeNodeIndex, destBuilding, isAccessibleMode, speakInstruction } = navigation.current;
+        if (!hasReceivedGpsFixRef.current) {
+          setActiveInput(current => current === 'start' ? null : current);
+        }
         const userLat = pos.coords.latitude;
         const userLng = pos.coords.longitude;
         const rawCoords = { lat: userLat, lng: userLng };
@@ -425,11 +425,17 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
               setLocationToast('Off-route detected — recalculating path...');
               fetchRealWalkingRoute(
                 rawCoords,
-                destBuilding.center,
+                campusData.nodes.find(n => n.id === destBuilding.entranceNodeId) ?? destBuilding.center,
                 '',
                 destBuilding.entranceNodeId,
-                campusData
+                campusData, { wheelchairAccessible: isAccessibleMode }
               ).then((recalculated) => {
+                if (!navigation.current.isNavigating) return;
+                if (!recalculated) {
+                  setLocationToast('No mapped detour. Check your position.');
+                  setTimeout(() => setLocationToast(null), 4000);
+                  return;
+                }
                 setRouteResult(recalculated);
                 setActiveNodeIndex(0);
                 if (recalculated.steps[0]) speakInstruction(`Rerouted. ${recalculated.steps[0].instruction}`);
@@ -455,7 +461,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
         else setIsLocating(false);
 
         const message = permissionDenied
-          ? 'Location permission was denied. Enable it in browser settings to use live tracking.'
+          ? 'GPS unavailable. Choose a gate or building.'
           : 'GPS signal is temporarily weak. Waiting for satellite lock...';
         setLocationToast(message);
         setTimeout(() => setLocationToast(null), 5000);
@@ -471,16 +477,24 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   const handleSearchChange = (q: string, target: 'search' | 'start' | 'dest') => {
     setActiveInput(target);
     setSearchQuery(q);
-    if (!q.trim()) {
-      setSearchResults([]);
-    } else {
-      setSearchResults(searchCampus(q, campusData));
-    }
+    setChoiceIndex(-1);
+  };
+
+  const chooseManualOrigin = () => {
+    stopLiveLocationTracking(true);
+    setLocationToast(null);
+    setLiveUserLocation(null);
+    setLiveLocationAccuracyMeters(null);
   };
 
   const handleSelectSearchResult = (res: SearchResult) => {
     if (activeInput === 'search') {
       setSelectedPlace(res.building);
+      if (res.matchingRoom) {
+        setIsPlaceSheetExpanded(true);
+        setActiveFloorFilter(res.matchingRoom.floor ?? 0);
+        setRoomSearchQuery(res.matchingRoom.name);
+      }
       setDestBuilding(res.building);
       setDestRoom(res.matchingRoom);
       setDestLabel(
@@ -496,13 +510,14 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
       setRecenterTrigger((prev) => prev + 1);
     } else if (activeInput === 'start') {
       setStartNodeId(res.building.entranceNodeId);
-      setStartCoords(res.building.center);
-      setLiveUserLocation(res.building.center);
+      setStartCoords(campusData.nodes.find(n => n.id === res.building.entranceNodeId) ?? res.building.center);
+      chooseManualOrigin();
       setStartLabel(
         res.matchingRoom ? `${res.building.code} - ${res.matchingRoom.name}` : res.building.name
       );
       setRecenterTrigger((prev) => prev + 1);
     }
+    setChoiceIndex(-1);
     setActiveInput(null);
     setSearchQuery('');
   };
@@ -512,29 +527,30 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
       const landmarkCoords = { lat: node.lat, lng: node.lng };
       setStartNodeId(node.id);
       setStartCoords(landmarkCoords);
-      setLiveUserLocation(landmarkCoords);
+      chooseManualOrigin();
       setStartLabel(node.label || `Node ${node.id}`);
       setRecenterTrigger((prev) => prev + 1);
     }
+    setChoiceIndex(-1);
     setActiveInput(null);
     setSearchQuery('');
   };
 
   const handleSwapLocations = () => {
     if (!destBuilding) return;
+    setDestRoom(undefined);
     const oldStartCoords = startCoords;
     const oldStartId = startNodeId;
     const oldStartLabel = startLabel;
 
     setStartNodeId(destBuilding.entranceNodeId);
-    setStartCoords(destBuilding.center);
-    setLiveUserLocation(destBuilding.center);
+    setStartCoords(campusData.nodes.find(n => n.id === destBuilding.entranceNodeId) ?? destBuilding.center);
+    chooseManualOrigin();
     setStartLabel(destLabel);
 
     const prevStartBuilding = campusData.buildings.find((b) => b.entranceNodeId === oldStartId);
     if (prevStartBuilding) {
       setDestBuilding(prevStartBuilding);
-      setDestRoom(undefined);
       setDestLabel(oldStartLabel);
     } else {
       const tempBuilding: Building = {
@@ -562,13 +578,20 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
     setDestRoom(room);
     setDestLabel(room ? `${building.code} — ${room.name}` : building.name);
     setSelectedPlace(null);
+    setIsStepsExpanded(false);
+    setBrowseOpen(false);
     setIsDirectionsMode(true);
+    setSearchQuery('');
+    setChoiceIndex(-1);
+    setActiveInput(null);
+    setSelectedCategory(null);
 
     if (originChoice === 'gps') {
       handleUseCurrentLocation();
     } else if (originChoice === 'oda_gate') {
       const odaNode = campusData.nodes.find((n) => n.id === 'n_oda_gate');
       if (odaNode) {
+        chooseManualOrigin();
         setStartNodeId(odaNode.id);
         setStartCoords({ lat: odaNode.lat, lng: odaNode.lng });
         setStartLabel('Oda Gateway');
@@ -577,6 +600,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
     } else if (originChoice === 'main_gate') {
       const gateNode = campusData.nodes.find((n) => n.id === 'n_main_gate');
       if (gateNode) {
+        chooseManualOrigin();
         setStartNodeId(gateNode.id);
         setStartCoords({ lat: gateNode.lat, lng: gateNode.lng });
         setStartLabel('ASTU MAIN GATE');
@@ -585,7 +609,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
     } else if (originChoice === 'ask') {
       setActiveInput('start');
       setSearchQuery('');
-    } else if (liveUserLocation) {
+    } else if (isLiveTracking && liveUserLocation) {
       setStartCoords(liveUserLocation);
       setStartLabel('My Live Location');
     } else {
@@ -597,6 +621,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   const handleStartNavigation = () => {
     if (!routeResult || routeResult.steps.length === 0) return;
     stopSimulation();
+    setRouteResult(routeResult);
     setIsNavigating(true);
     setActiveNodeIndex(0);
     setFollowUser(true);
@@ -612,6 +637,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
     stopLiveLocationTracking(true);
     stopSimulation();
 
+    setRouteResult(routeResult);
     setIsNavigating(true);
     setIsSimulating(true);
     setIsSimulationPaused(false);
@@ -633,12 +659,12 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
       speakInstruction(`Starting demo walk. ${routeResult.steps[0].instruction}`);
     }
 
-    setLocationToast('Demo Walk Simulator Started');
-    setTimeout(() => setLocationToast(null), 3000);
+    setLocationToast(null);
   };
 
   const handleStopNavigation = () => {
     stopSimulation();
+    if (!isLiveTracking) setLiveUserLocation(null);
     setIsNavigating(false);
     setActiveNodeIndex(0);
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -736,7 +762,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
         simTimerRef.current = null;
       }
     };
-  }, [isSimulating, isSimulationPaused, simulationSpeed, routeResult, activeNodeIndex, isVoiceGuidance, destLabel]);
+  }, [isSimulating, isSimulationPaused, simulationSpeed, routeResult, activeNodeIndex, isVoiceGuidance, destLabel, speakInstruction]);
 
   const handleNextStep = () => {
     if (!routeResult) return;
@@ -858,7 +884,8 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   }, [selectedPlace, filteredRooms]);
 
   const isArrived =
-    isNavigating && routeResult && activeNodeIndex === routeResult.steps.length - 1;
+    isNavigating && routeResult && liveUserLocation && activeNodeIndex === routeResult.steps.length - 1 &&
+    calculateHaversineDistance(liveUserLocation, routeResult.path[routeResult.path.length - 1]) < 12;
 
   const currentNavNode =
     isNavigating && routeResult && routeResult.steps[activeNodeIndex]
@@ -874,29 +901,67 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
     return matchingStep ? matchingStep.instruction : `Heading towards ${destLabel}`;
   }, [routeResult, activeNodeIndex, isArrived, destLabel]);
 
-  // Dynamic bottom positioning for floating action rail (Assistant, Layer, GPS)
+  const handlePickerKey = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    const landmarks = activeInput === 'start' && !searchQuery.trim();
+    const count = landmarks ? originChoices.length : searchResults.length;
+    if (event.key === 'Escape') {
+      setChoiceIndex(-1);
+      setActiveInput(null);
+      setSearchQuery('');
+      event.currentTarget.blur();
+    } else if (count && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault();
+      const next = event.key === 'ArrowDown' ? (choiceIndex + 1) % count : choiceIndex <= 0 ? count - 1 : choiceIndex - 1;
+      setChoiceIndex(next);
+      document.getElementById('place-choice-' + next)?.scrollIntoView({block: 'nearest'});
+    } else if (count && event.key === 'Enter') {
+      event.preventDefault();
+      const index = choiceIndex >= 0 && choiceIndex < count ? choiceIndex : 0;
+      if (landmarks) handleSelectLandmarkNode(originChoices[index]);
+      else handleSelectSearchResult(searchResults[index]);
+      event.currentTarget.blur();
+    }
+  };
+
+  const screenRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const screen = screenRef.current;
+    if (!screen) return;
+    const panel = screen.querySelector<HTMLElement>('.campus-place, .campus-route, .walk-guide');
+    if (!panel) {
+      screen.style.removeProperty('--panel-inset');
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      screen.style.setProperty('--panel-inset', Math.max(0, window.innerHeight - panel.getBoundingClientRect().top) + 'px');
+    });
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [isNavigating, isDirectionsMode, selectedPlace, routeResult]);
+
+  // Keep map controls clear of mobile sheets.
   // Automatically shifts above mobile bottom sheets (location detail peek, route summary)
   // or hides when sheets are expanded on small screens to prevent overlap.
   const floatingRailPosition = useMemo(() => {
     if (isNavigating) {
-      return 'bottom-[250px] md:bottom-8';
+      return 'md:bottom-8';
     }
     if (selectedPlace && !isDirectionsMode) {
       if (isPlaceSheetExpanded) {
         return 'hidden md:flex md:bottom-8';
       }
-      return 'bottom-[200px] md:bottom-8';
+      return 'md:bottom-8';
     }
     if (isDirectionsMode && routeResult) {
       if (isStepsExpanded) {
         return 'hidden md:flex md:bottom-8';
       }
-      return 'bottom-[210px] md:bottom-8';
+      return 'md:bottom-8';
     }
     return 'bottom-[max(1.25rem,env(safe-area-inset-bottom))] md:bottom-8';
   }, [isNavigating, selectedPlace, isDirectionsMode, isPlaceSheetExpanded, routeResult, isStepsExpanded]);
 
-  // Sliding Carousel Image Navigation
+  // Optional gallery
   const placeImages = selectedPlace?.details?.images || [];
   const handleNextImage = () => {
     if (placeImages.length > 0) {
@@ -925,13 +990,23 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
   }, [selectedCategory, campusData, liveUserLocation]);
 
   return (
-    <div className="fixed inset-0 w-full h-full h-[100dvh] overflow-hidden bg-slate-100 font-sans text-slate-800 select-none">
-      {/* Fullscreen Interactive Canvas */}
+    <div ref={screenRef} className="fixed inset-0 w-full h-full h-[100dvh] overflow-hidden bg-slate-100 font-sans text-slate-800 select-none">
+      <div className="absolute inset-0">
       <GoogleMapCanvas
         campusData={campusData}
         selectedBuilding={selectedPlace}
         onSelectBuilding={(b) => {
-          setSelectedPlace(b);
+          if (isNavigating) return;
+          if (activeInput === 'start') {
+            const entrance = campusData.nodes.find(n => n.id === b.entranceNodeId);
+            if (entrance) handleSelectLandmarkNode(entrance);
+            return;
+          }
+          setChoiceIndex(-1);
+          setActiveInput(null);
+          setSearchQuery('');
+          setSelectedCategory(null);
+          setSelectedPlace(isDirectionsMode ? null : b);
           setRecenterTrigger((prev) => prev + 1);
           if (isDirectionsMode) {
             setDestBuilding(b);
@@ -939,9 +1014,9 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
             setDestLabel(b.name);
           }
         }}
-        routeResult={routeResult}
-        startNodeId={startNodeId}
-        targetNodeId={destBuilding?.entranceNodeId}
+        routeResult={ready || isNavigating ? routeResult : null}
+        startNodeId={startLabel && !picking ? startNodeId : null}
+        targetNodeId={isDirectionsMode ? destBuilding?.entranceNodeId : null}
         mapType={mapType}
         currentNavNode={currentNavNode}
         liveUserLocation={liveUserLocation}
@@ -955,26 +1030,33 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
         zoomOutTrigger={zoomOutTrigger}
       />
 
+      </div>
       {/* GPS LOCATION TOAST NOTIFICATION BANNER */}
       {locationToast && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 bg-gray-900/95 backdrop-blur-md text-white text-xs font-bold rounded-full shadow-2xl flex items-center gap-2 border border-white/20 transition-all animate-bounce max-w-[90vw]">
-          {isLocating ? <Loader2 className="w-4 h-4 animate-spin text-blue-400 flex-shrink-0" /> : <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />}
-          <span className="truncate">{locationToast}</span>
+        <div role="status" className="absolute top-4 left-1/2 -translate-x-1/2 z-[1600] px-4 py-2 bg-gray-900/95 backdrop-blur-md text-white text-xs font-bold rounded-full shadow-2xl flex items-center gap-2 border border-white/20 pointer-events-none w-max max-w-[90vw]">
+          {isLocating ? <Loader2 className="w-4 h-4 animate-spin text-blue-400 flex-shrink-0" /> : null}
+          <span>{locationToast}</span>
         </div>
       )}
 
       {/* TOP FLOATING SEARCH BAR & DROPDOWN RESULTS (HIGHEST PRIORITY Z-INDEX z-[1000]) */}
       {!isNavigating && (
-        <div className="absolute top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 md:top-4 md:left-4 md:translate-x-0 z-[1000] w-[calc(100vw-1.5rem)] max-w-[420px] md:w-[420px] pointer-events-auto">
-          <div className="bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden">
+        <div className="campus-directory absolute top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 md:top-4 md:left-4 md:translate-x-0 z-[1000] w-[calc(100vw-1.5rem)] max-w-[420px] md:w-[420px] pointer-events-auto">
+          <div className="directory-search bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden">
             {!isDirectionsMode ? (
               <div className="flex items-center px-3.5 py-2 md:px-4 md:py-2.5 gap-2.5">
                 <Search className="w-4 h-4 text-blue-600 flex-shrink-0" />
                 <input
                   type="text"
-                  placeholder="Search ASTU buildings, rooms..."
+                  aria-label="Search ASTU buildings and rooms"
+                  placeholder="Find a building or room"
+                  onKeyDown={handlePickerKey}
                   value={activeInput === 'search' ? searchQuery : ''}
-                  onFocus={() => setActiveInput('search')}
+                  onFocus={() => {
+                    setSelectedPlace(null);
+                    setActiveInput('search');
+                    setSelectedCategory(null);
+                  }}
                   onChange={(e) => handleSearchChange(e.target.value, 'search')}
                   className="w-full outline-none text-xs md:text-sm text-gray-800 placeholder-gray-500 bg-transparent font-medium py-1 min-w-0"
                 />
@@ -982,6 +1064,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                   <button
                     onClick={() => {
                       setSearchQuery('');
+                      setChoiceIndex(-1);
                       setActiveInput(null);
                     }}
                     className="p-1 text-gray-400 hover:text-gray-600 rounded-full transition-colors cursor-pointer"
@@ -999,7 +1082,15 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                   <Sparkles className="w-4 h-4 text-blue-400 group-hover:text-blue-300 transition-colors" />
                 </button>
                 <button
-                  onClick={() => setIsDirectionsMode(true)}
+                  onClick={() => {
+                    setSelectedCategory(null);
+                    setSelectedPlace(null);
+                    setSearchQuery('');
+                    setIsStepsExpanded(false);
+                    setBrowseOpen(false);
+                    setIsDirectionsMode(true);
+                    setActiveInput(startLabel ? 'dest' : 'start');
+                  }}
                   className="p-2 md:p-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors shadow flex-shrink-0 cursor-pointer"
                   title="Get Directions"
                 >
@@ -1007,20 +1098,26 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                 </button>
               </div>
             ) : (
-              <div className="p-3 flex flex-col gap-2.5">
+              <div className="direction-fields p-3 flex flex-col gap-2.5">
                 <div className="flex items-center justify-between border-b border-gray-100 pb-2">
                   <div className="flex items-center gap-2">
-                    <span className="w-5 h-5 rounded-full bg-blue-600 text-white font-bold text-[10px] flex items-center justify-center">
-                      G
-                    </span>
-                    <span className="font-bold text-gray-800 text-xs">ASTU Walking Directions</span>
+                    <Footprints size={18} className="text-blue-700" />
+                    <span className="font-bold text-slate-900 text-sm">Walking directions</span>
                   </div>
                   <button
                     onClick={() => {
+                      setIsStepsExpanded(false);
                       setIsDirectionsMode(false);
+                      setChoiceIndex(-1);
+                      setActiveInput(null);
+                      setSearchQuery('');
+                      setDestBuilding(null);
+                      setDestLabel('');
+                      setDestRoom(undefined);
+                      setSelectedPlace(null);
                       setRouteResult(null);
                     }}
-                    className="text-gray-400 hover:text-gray-600 p-0.5 cursor-pointer"
+                    aria-label="Close directions" className="p-2 text-slate-600"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -1029,7 +1126,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                 <div className="flex items-center justify-between border-b border-gray-100 pb-2 text-[11px] font-medium text-gray-600">
                   <div className="flex items-center gap-1.5">
                     <button
-                      onClick={() => setIsAccessibleMode(false)}
+                      aria-pressed={!isAccessibleMode} onClick={() => setIsAccessibleMode(false)}
                       className={`flex items-center gap-1.5 px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                         !isAccessibleMode
                           ? 'bg-blue-600 text-white shadow-sm'
@@ -1046,17 +1143,16 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                           ? 'bg-emerald-600 text-white shadow-sm'
                           : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
                       }`}
-                      title="Accessible route avoiding stairs and steep paths"
+                      aria-pressed={isAccessibleMode} title="Avoid paths marked as stairs or inaccessible"
                     >
-                      <Accessibility className="w-3.5 h-3.5" /> Accessible
+                      <Accessibility className="w-3.5 h-3.5" /> Avoid stairs
                     </button>
                   </div>
 
-                  <span className="text-[10px] text-gray-400 font-bold uppercase tracking-wider">
-                    {isAccessibleMode ? 'Ramps Only' : 'Fastest'}
-                  </span>
+
                 </div>
 
+                {isAccessibleMode && <p role="status" className="text-xs text-amber-900 bg-amber-50 p-2 rounded">Uses mapped path data. Steps, slopes and ramps are unverified.</p>}
                 <div className="flex items-center gap-2 relative">
                   <div className="flex flex-col items-center gap-1">
                     <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white shadow" />
@@ -1067,7 +1163,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                   <div className="flex-1 flex flex-col gap-1.5 min-w-0">
                     <input
                       type="text"
-                      placeholder="Choose starting point..."
+                      ref={originField} onKeyDown={handlePickerKey} aria-label="Starting point" placeholder="Choose starting point"
                       value={activeInput === 'start' ? searchQuery : startLabel}
                       onFocus={() => {
                         setActiveInput('start');
@@ -1078,7 +1174,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                     />
                     <input
                       type="text"
-                      placeholder="Choose destination..."
+                      ref={destinationField} onKeyDown={handlePickerKey} aria-label="Destination" placeholder="Choose destination"
                       value={activeInput === 'dest' ? searchQuery : destLabel}
                       onFocus={() => {
                         setActiveInput('dest');
@@ -1090,7 +1186,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                   </div>
 
                   <button
-                    onClick={handleSwapLocations}
+                    disabled={!startLabel || !destBuilding || picking} onClick={handleSwapLocations}
                     className="p-1.5 hover:bg-gray-100 rounded-full text-gray-500 hover:text-gray-800 transition-colors cursor-pointer flex-shrink-0"
                     title="Swap Origin and Destination"
                   >
@@ -1100,70 +1196,44 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
               </div>
             )}
 
+            {isDirectionsMode && ready && destBuilding && !routeResult && (
+              <p role="status" className="p-3 text-sm text-slate-800">{preview ? 'Already at this entrance.' : 'No mapped path. Choose another starting point.'}</p>
+            )}
             {/* Dropdown Results */}
             {activeInput && (
-              <div className="max-h-64 overflow-y-auto custom-scrollbar divide-y divide-gray-100 border-t border-gray-100 bg-white shadow-2xl">
+              <div id="campus-results" className="max-h-64 overflow-y-auto custom-scrollbar divide-y divide-gray-100 border-t border-gray-100 bg-white shadow-2xl">
                 {activeInput === 'start' && (
-                  <div
-                    onClick={handleUseCurrentLocation}
-                    className="p-2.5 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold text-xs cursor-pointer flex items-center gap-2 border-b border-blue-100"
-                  >
-                    {isLocating ? (
-                      <Loader2 className="w-4 h-4 animate-spin text-blue-600 flex-shrink-0" />
-                    ) : (
-                      <LocateFixed className="w-4 h-4 text-blue-600 flex-shrink-0" />
-                    )}
-                    <span className="truncate">{isLocating ? 'Starting live tracking...' : isLiveTracking ? 'Live GPS tracking is active' : 'Use My Live GPS Location'}</span>
+                  <button disabled={isLocating} onClick={handleUseCurrentLocation} className="flex w-full gap-2 items-center px-4 py-3 text-sm font-semibold bg-blue-50 text-blue-800">
+                    <Navigation size={16} />{isLocating ? 'Finding your location...' : 'Use my GPS location'}
+                  </button>
+                )}
+                {activeInput === 'start' && !searchQuery.trim() && (
+                  <div>
+                    <p className="directory-label">Gates and entrances</p>
+                    {originChoices.map((n, idx) => (
+                      <button type="button" key={n.id} id={'place-choice-' + idx} data-highlight={idx === choiceIndex}
+                        onClick={() => handleSelectLandmarkNode(n)} className="place-choice">
+                        <MapPin size={16} />{n.label}
+                      </button>
+                    ))}
                   </div>
                 )}
-
-                {activeInput === 'start' && !searchQuery && (
-                  <div className="p-2">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400 px-2 py-1">
-                      Campus Landmarks & Entrance Gates
-                    </p>
-                    {campusData.nodes
-                      .filter((n) => n.label)
-                      .map((n) => (
-                        <div
-                          key={n.id}
-                          onClick={() => handleSelectLandmarkNode(n)}
-                          className="px-3 py-2 hover:bg-blue-50 text-xs cursor-pointer flex items-center justify-between text-gray-700"
-                        >
-                          <span className="flex items-center gap-1.5 truncate">
-                            <MapPin className="w-3.5 h-3.5 text-red-500 flex-shrink-0" /> {n.label}
-                          </span>
-                          <span className="text-[10px] text-gray-400 flex-shrink-0">Landmark</span>
-                        </div>
-                      ))}
+                {searchQuery.trim() && !searchResults.length && (
+                  <div role="status" className="p-4 text-sm">
+                    <strong>No campus matches</strong>
+                    <p className="text-slate-600">Try a building code, room or landmark.</p>
                   </div>
                 )}
-
                 {searchResults.map((res, idx) => (
-                  <div
-                    key={idx}
+                  <button type="button" key={idx} id={'place-choice-' + idx} data-highlight={idx === choiceIndex}
                     onClick={() => handleSelectSearchResult(res)}
-                    className="p-2.5 hover:bg-blue-50 cursor-pointer transition-colors flex items-center gap-3"
+                    className="place-choice"
                   >
-                    {res.building.details?.images?.[0] ? (
-                      <img
-                        src={res.building.details.images[0]}
-                        alt={res.building.name}
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none';
-                        }}
-                        className="w-10 h-10 rounded-lg object-cover flex-shrink-0 border border-gray-200"
-                      />
-                    ) : (
-                      <div className="w-10 h-10 rounded-lg bg-blue-600 text-white font-bold text-xs flex items-center justify-center flex-shrink-0">
-                        {res.building.code}
-                      </div>
-                    )}
-
+                    <MapPin size={18} />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-gray-900 text-xs truncate">{res.building.name}</span>
-                        <span className="text-[10px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded font-bold ml-1 flex-shrink-0">
+                        <span className="font-semibold text-slate-900 text-sm text-left">{res.building.name}</span>
+                        <span className="building-code ml-2">
                           {res.building.code}
                         </span>
                       </div>
@@ -1172,20 +1242,25 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                           <DoorOpen className="w-3 h-3 flex-shrink-0" /> Room: {res.matchingRoom.name}
                         </p>
                       ) : (
-                        <p className="text-[10px] text-gray-400 truncate mt-0.5">
+                        <p className="text-xs text-slate-600 truncate mt-0.5">
                           {res.building.details?.department || res.building.category}
                         </p>
                       )}
                     </div>
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
           </div>
 
-          {/* QUICK CATEGORY CHIPS BAR (GOOGLE MAPS STYLE) */}
-          {!isDirectionsMode && !activeInput && (
-            <div className="mt-2 flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none] select-none px-0.5">
+          {!isDirectionsMode && !activeInput && !selectedPlace && (
+            <div className={browseOpen ? 'campus-categories expanded' : 'campus-categories'}>
+              <button className="browse-toggle" aria-expanded={browseOpen} onClick={() => {
+                setBrowseOpen(!browseOpen);
+                setSelectedCategory(null);
+              }}>
+                <MapPin size={16} /> {browseOpen ? 'Close categories' : 'Browse campus'}
+              </button>
               {CAMPUS_CATEGORIES.map((cat) => {
                 const IconComp = cat.icon;
                 const isSelected = selectedCategory === cat.id;
@@ -1193,13 +1268,9 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                   <button
                     key={cat.id}
                     onClick={() => setSelectedCategory(isSelected ? null : cat.id)}
-                    className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs whitespace-nowrap shadow-sm transition-all cursor-pointer border ${
-                      isSelected
-                        ? 'bg-slate-900 text-white border-slate-900 shadow-md scale-105 font-bold'
-                        : 'bg-white/95 text-slate-700 hover:text-slate-950 hover:bg-white border-slate-200/90 font-medium'
-                    }`}
+                    aria-pressed={isSelected}
                   >
-                    <IconComp className={`w-3.5 h-3.5 ${isSelected ? 'text-white' : cat.iconColor}`} />
+                    <IconComp className={`w-3.5 h-3.5 ${isSelected ? 'text-blue-700' : cat.iconColor}`} />
                     <span>{cat.label}</span>
                   </button>
                 );
@@ -1207,808 +1278,200 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
             </div>
           )}
 
-          {/* FIND NEAREST CAMPUS VENUES DRAWER */}
+          {!isDirectionsMode && !activeInput && browseOpen && !selectedPlace && !selectedCategory && (
+            <section className="campus-index">
+              <h2 className="directory-label">Campus directory ({campusData.buildings.length})</h2>
+              {campusData.buildings.slice().sort((a,b) => a.name.localeCompare(b.name)).map(b => (
+                <button key={b.id} onClick={() => {
+                  setSelectedPlace(b);
+                  setRecenterTrigger(t => t + 1);
+                }}><span>{b.name}</span><small>{b.code}</small></button>
+              ))}
+            </section>
+          )}
           {!isDirectionsMode && selectedCategory && (
-            <div className="mt-2 bg-white/95 backdrop-blur-md rounded-2xl shadow-2xl border border-gray-200 overflow-hidden max-h-[380px] flex flex-col pointer-events-auto animate-in fade-in slide-in-from-top-2 duration-200">
-              <div className="px-3.5 py-2.5 bg-gray-50 border-b border-gray-100 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-black uppercase tracking-wider text-gray-700">
-                    {CAMPUS_CATEGORIES.find((c) => c.id === selectedCategory)?.label}
-                  </span>
-                  <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-blue-100 text-blue-700">
-                    {categoryPlaces.length} locations
-                  </span>
+            <section className="category-results">
+              <header>
+                <h2>{CAMPUS_CATEGORIES.find(c => c.id === selectedCategory)?.label} ({categoryPlaces.length})</h2>
+                <button onClick={() => setSelectedCategory(null)} aria-label="Clear category"><X size={18}/></button>
+              </header>
+              {!categoryPlaces.length && <p role="status" className="p-4">No places in this category.</p>}
+              {categoryPlaces.map(({building,distanceMeters}) => (
+                <div key={building.id}>
+                  <button className="text-left flex-1" onClick={() => {
+                    setSelectedPlace(building);
+                    setRecenterTrigger(t => t + 1);
+                  }}>
+                    <strong>{building.name}</strong>
+                    <span className="block text-sm text-slate-600">
+                      {building.code} / {getFacilityOperatingStatus(building).badgeLabel}
+                      {distanceMeters !== null && ` / ${formatDistance(distanceMeters)} away`}
+                    </span>
+                  </button>
+                  <button className="room-route" aria-label={`Directions to ${building.name}`}
+                    onClick={() => handleOpenDirectionsToPlace(building, undefined, isLiveTracking && liveUserLocation ? 'gps' : 'ask')}>
+                    <CornerUpRight size={17}/> Route
+                  </button>
                 </div>
-                <button
-                  onClick={() => setSelectedCategory(null)}
-                  className="text-gray-400 hover:text-gray-700 p-1 rounded-full hover:bg-gray-200 transition-colors cursor-pointer"
-                  title="Close category drawer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              <div className="overflow-y-auto divide-y divide-gray-100 custom-scrollbar p-1">
-                {categoryPlaces.length === 0 ? (
-                  <div className="p-4 text-center text-xs text-gray-500">
-                    No locations found in this category.
-                  </div>
-                ) : (
-                  categoryPlaces.map(({ building, distanceMeters }) => (
-                    <div
-                      key={building.id}
-                      className="p-2.5 hover:bg-blue-50/70 rounded-xl transition-colors flex items-center justify-between gap-2.5 group"
-                    >
-                      <div
-                        className="flex-1 min-w-0 cursor-pointer"
-                        onClick={() => {
-                          setSelectedPlace(building);
-                          setRecenterTrigger((prev) => prev + 1);
-                        }}
-                      >
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <h4 className="font-bold text-xs text-gray-900 group-hover:text-blue-600 transition-colors truncate">
-                            {building.name}
-                          </h4>
-                          <span className="text-[10px] font-extrabold px-1.5 py-0.2 bg-gray-100 text-gray-600 rounded">
-                            {building.code}
-                          </span>
-                          {(() => {
-                            const bStatus = getFacilityOperatingStatus(building);
-                            return (
-                              <span
-                                className={`text-[9px] font-bold px-1.5 py-0.2 rounded-full flex items-center gap-1 ${bStatus.badgeBg} ${bStatus.badgeColor}`}
-                              >
-                                <span
-                                  className={`w-1.5 h-1.5 rounded-full ${
-                                    bStatus.status === 'open' || bStatus.status === 'open_24_7'
-                                      ? 'bg-emerald-500'
-                                      : bStatus.status === 'closing_soon' || bStatus.status === 'lunch_break'
-                                      ? 'bg-amber-500'
-                                      : 'bg-rose-500'
-                                  }`}
-                                />
-                                {bStatus.badgeLabel}
-                              </span>
-                            );
-                          })()}
-                        </div>
-                        <p className="text-[11px] text-gray-500 truncate mt-0.5">
-                          {building.details?.department || building.details?.description || 'ASTU Campus'}
-                        </p>
-                        {distanceMeters !== null && (
-                          <div className="flex items-center gap-1 text-[11px] font-extrabold text-emerald-600 mt-0.5">
-                            <Footprints className="w-3 h-3" />
-                            <span>{formatDistance(distanceMeters)} away</span>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1.5 flex-shrink-0">
-                        <button
-                          onClick={() => {
-                            setSelectedPlace(building);
-                            setRecenterTrigger((prev) => prev + 1);
-                          }}
-                          className="p-1.5 hover:bg-gray-100 rounded-lg text-gray-600 hover:text-gray-900 text-xs font-semibold transition-colors cursor-pointer"
-                          title="View on Map"
-                        >
-                          <MapPin className="w-4 h-4 text-gray-600" />
-                        </button>
-
-                        <button
-                          onClick={() => {
-                            setSelectedCategory(null);
-                            handleOpenDirectionsToPlace(building, undefined, liveUserLocation ? 'gps' : 'main_gate');
-                          }}
-                          className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold flex items-center gap-1 shadow-sm transition-all active:scale-95 cursor-pointer"
-                          title="Get walking directions"
-                        >
-                          <Navigation className="w-3 h-3 fill-white" />
-                          <span>Go</span>
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
+              ))}
+            </section>
           )}
         </div>
       )}
 
       {/* RICH PLACE DETAILS SHEET (Z-INDEX z-[1000]) */}
       {selectedPlace && !isNavigating && !isDirectionsMode && (
-        <div className="absolute bottom-0 left-0 right-0 md:top-[88px] md:left-4 md:right-auto md:bottom-auto z-[1000] w-full md:w-[420px] pointer-events-auto transition-all duration-300">
-          <div className="bg-white rounded-t-[28px] md:rounded-2xl shadow-[0_20px_50px_rgba(15,23,42,0.22)] border border-slate-200/90 overflow-hidden flex flex-col transition-all duration-300 max-h-[85vh] md:max-h-[calc(100vh-110px)]">
-            
-            {/* MOBILE DRAG PEEK BAR (Shown only on mobile when NOT expanded) */}
-            <div className="md:hidden">
-              {!isPlaceSheetExpanded ? (
-                <div
-                  onClick={() => setIsPlaceSheetExpanded(true)}
-                  className="p-3.5 flex flex-col gap-2 cursor-pointer hover:bg-slate-50 transition-colors"
-                >
-                  <div className="w-10 h-1 bg-slate-300 rounded-full mx-auto" />
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      {placeImages[0] && !heroImageError ? (
-                        <img
-                          src={placeImages[0]}
-                          alt={selectedPlace.name}
-                          onError={() => setHeroImageError(true)}
-                          className="w-12 h-12 rounded-xl object-cover flex-shrink-0 border border-slate-200 shadow-2xs"
-                        />
-                      ) : (
-                        <div className="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center flex-shrink-0 border border-slate-200 text-slate-600">
-                          <Building2 className="w-5 h-5 text-blue-600" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-[10px] font-extrabold uppercase text-slate-800 bg-slate-100 px-1.5 py-0.2 rounded">
-                            {selectedPlace.code}
-                          </span>
-                          <span className="text-[10px] font-semibold text-slate-400 uppercase">
-                            {selectedPlace.category}
-                          </span>
-                          {operatingStatus && (
-                            <span className={`text-[9px] font-bold px-1.5 py-0.2 rounded-full flex items-center gap-1 ${operatingStatus.badgeBg} ${operatingStatus.badgeColor}`}>
-                              <span className={`w-1.5 h-1.5 rounded-full ${
-                                operatingStatus.status === 'open' || operatingStatus.status === 'open_24_7'
-                                  ? 'bg-emerald-500 animate-pulse'
-                                  : operatingStatus.status === 'closing_soon' || operatingStatus.status === 'lunch_break'
-                                  ? 'bg-amber-500'
-                                  : 'bg-rose-500'
-                              }`} />
-                              {operatingStatus.badgeLabel}
-                            </span>
-                          )}
-                        </div>
-                        <h3 className="font-extrabold text-xs text-slate-900 truncate mt-0.5">
-                          {selectedPlace.name}
-                        </h3>
-                        {selectedPlaceDistance !== null && (
-                          <div className="flex items-center gap-1 text-[11px] font-bold text-emerald-600 mt-0.5">
-                            <Footprints className="w-3 h-3" />
-                            <span>{formatDistance(selectedPlaceDistance)} away</span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleOpenDirectionsToPlace(selectedPlace);
-                        }}
-                        className="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-xl shadow-xs flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Navigation className="w-3.5 h-3.5 fill-white" />
-                        <span>Go</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedPlace(null);
-                        }}
-                        className="p-2 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
+        <div className="campus-place absolute bottom-0 left-0 right-0 md:top-[88px] md:left-4 md:right-auto md:bottom-auto z-[1000] w-full md:w-[420px] pointer-events-auto transition-all duration-300">
+          <div className="place-panel">
+            {!isPlaceSheetExpanded && (
+              <div className="place-peek md:hidden">
+                <button className="min-w-0 flex-1 text-left" onClick={() => setIsPlaceSheetExpanded(true)} aria-expanded={false}>
+                  <span className="building-code">{selectedPlace.code}</span>
+                  <span className="ml-2 text-xs text-slate-600">{operatingStatus?.badgeLabel}</span>
+                  <strong className="block text-base leading-tight">{selectedPlace.name}</strong>
+                  {selectedPlaceDistance !== null && <span className="text-sm">{formatDistance(selectedPlaceDistance)} away</span>}
+                </button>
+                <button className="way-action" onClick={() => handleOpenDirectionsToPlace(selectedPlace)}>Route</button>
+                <button aria-label="Close place" onClick={() => setSelectedPlace(null)}><X size={18} /></button>
+              </div>
+            )}
+            <div className={isPlaceSheetExpanded ? 'place-body' : 'place-body hidden md:block'}>
+              <header className="place-heading">
+                <div className="flex items-center gap-3">
+                  <span className="building-code">{selectedPlace.code}</span>
+                  <span className="flex-1 capitalize text-sm text-slate-600">{selectedPlace.category}</span>
+                  <button className="md:hidden" onClick={() => setIsPlaceSheetExpanded(false)} aria-label="Collapse details"><ChevronDown size={20} /></button>
+                  <button onClick={() => setSelectedPlace(null)} aria-label="Close location details"><X size={20} /></button>
                 </div>
-              ) : (
-                /* Mobile Drag Handle to collapse when expanded */
-                <div
-                  onClick={() => setIsPlaceSheetExpanded(false)}
-                  className="w-full pt-2.5 pb-1 flex flex-col items-center justify-center cursor-pointer hover:bg-slate-50 transition-colors border-b border-slate-100"
-                >
-                  <div className="w-10 h-1 bg-slate-300 rounded-full mb-1" />
-                  <span className="text-[10px] font-bold text-slate-400 flex items-center gap-1">
-                    <span>Swipe down or tap to collapse</span>
-                    <ChevronDown className="w-3 h-3" />
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {/* FULL LOCATION DETAILS VIEW (Visible on desktop always; visible on mobile when isPlaceSheetExpanded) */}
-            <div
-              className={`flex-col overflow-y-auto custom-scrollbar transition-all duration-300 ${
-                isPlaceSheetExpanded ? 'flex' : 'hidden md:flex'
-              }`}
-            >
-              {/* HERO MEDIA HEADER */}
-              {placeImages.length > 0 && !heroImageError ? (
-                <div className="relative h-48 bg-slate-950 overflow-hidden flex-shrink-0 group">
-                  <img
-                    src={placeImages[activeImageIndex]}
-                    alt={selectedPlace.name}
-                    onError={() => setHeroImageError(true)}
-                    className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/30 to-slate-950/40" />
-
-                  {/* Floating Action Controls on Media */}
-                  <div className="absolute top-3 left-3 right-3 flex items-center justify-between z-10">
-                    <div className="flex items-center gap-1.5">
-                      <span className="px-2 py-0.5 bg-slate-900/80 backdrop-blur-md border border-white/10 rounded-md text-[10px] font-extrabold uppercase text-white tracking-wider">
-                        {selectedPlace.category}
-                      </span>
-                      {selectedPlace.details?.verified && (
-                        <span className="px-2 py-0.5 bg-emerald-600/90 backdrop-blur-md rounded-md text-[10px] font-bold text-white flex items-center gap-1 shadow-xs">
-                          <CheckCircle2 className="w-3 h-3" /> Verified
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleSharePlace(selectedPlace)}
-                        className="w-7 h-7 rounded-full bg-slate-900/80 hover:bg-slate-900 text-white backdrop-blur-md border border-white/15 flex items-center justify-center transition-colors cursor-pointer"
-                        title="Share Location"
-                      >
-                        <Share2 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedPlace(null)}
-                        className="w-7 h-7 rounded-full bg-slate-900/80 hover:bg-slate-900 text-white backdrop-blur-md border border-white/15 flex items-center justify-center transition-colors cursor-pointer"
-                        title="Close Location Details"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Carousel Page Navigation Controls */}
-                  {placeImages.length > 1 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handlePrevImage}
-                        className="absolute left-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-slate-950/60 hover:bg-slate-950/90 text-white flex items-center justify-center transition-colors shadow z-10 cursor-pointer"
-                        title="Previous Image"
-                      >
-                        <ChevronLeft className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleNextImage}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-slate-950/60 hover:bg-slate-950/90 text-white flex items-center justify-center transition-colors shadow z-10 cursor-pointer"
-                        title="Next Image"
-                      >
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                      <div className="absolute bottom-12 right-3 px-2 py-0.5 bg-slate-950/70 backdrop-blur-md border border-white/10 rounded-md text-[10px] font-bold text-white z-10">
-                        {activeImageIndex + 1} / {placeImages.length}
-                      </div>
-                    </>
-                  )}
-
-                  {/* Bottom Title Overlay */}
-                  <div className="absolute bottom-3 left-4 right-4 text-white z-10">
-                    <span className="text-[10px] font-extrabold uppercase text-blue-300 tracking-wider">
-                      Block {selectedPlace.code}
-                    </span>
-                    <h2 className="font-black text-base md:text-lg leading-tight truncate text-white drop-shadow-sm mt-0.5">
-                      {selectedPlace.name}
-                    </h2>
-                  </div>
-                </div>
-              ) : (
-                /* Typographic Header (When no photo available) */
-                <div className="p-4 bg-slate-50 border-b border-slate-100 flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 flex-wrap mb-1">
-                      <span className="px-2 py-0.5 bg-slate-900 text-white rounded text-[10px] font-extrabold uppercase tracking-wider">
-                        {selectedPlace.code}
-                      </span>
-                      <span className="px-2 py-0.5 bg-slate-200 text-slate-700 rounded text-[10px] font-bold uppercase">
-                        {selectedPlace.category}
-                      </span>
-                      {selectedPlace.details?.verified && (
-                        <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded text-[10px] font-bold flex items-center gap-1">
-                          <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Verified
-                        </span>
-                      )}
-                    </div>
-                    <h2 className="font-black text-base text-slate-900 leading-tight">
-                      {selectedPlace.name}
-                    </h2>
-                    {selectedPlace.details?.department && (
-                      <p className="text-xs text-slate-500 font-medium mt-0.5 truncate">
-                        {selectedPlace.details.department}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1 flex-shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => handleSharePlace(selectedPlace)}
-                      className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
-                      title="Share Location"
-                    >
-                      <Share2 className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedPlace(null)}
-                      className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
-                      title="Close"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* LOCATION BODY CONTENT */}
-              <div className="p-4 flex flex-col gap-3.5">
-                
-                {/* PRIMARY ACTION BAR (AUTHORITATIVE & SINGLE) */}
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenDirectionsToPlace(selectedPlace)}
-                    className="flex-1 py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-xl shadow-xs flex items-center justify-center gap-2 transition-all active:scale-98 cursor-pointer"
-                  >
-                    <Navigation className="w-4 h-4 fill-white" />
-                    <span>Directions</span>
-                    {selectedPlaceDistance !== null && (
-                      <span className="text-[11px] font-normal opacity-90">
-                        • {formatDistance(selectedPlaceDistance)}
-                      </span>
-                    )}
+                <h2>{selectedPlace.name}</h2>
+                {selectedPlace.details?.department && <p>{selectedPlace.details.department}</p>}
+                <div className="place-actions">
+                  <button className="way-action flex-1" onClick={() => handleOpenDirectionsToPlace(selectedPlace)}>
+                    <Navigation size={17} /> Directions
+                    {selectedPlaceDistance !== null && <span>{formatDistance(selectedPlaceDistance)}</span>}
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleSharePlace(selectedPlace)}
-                    className="p-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition-colors cursor-pointer"
-                    title="Share Location"
-                  >
-                    <Share2 className="w-4 h-4" />
-                  </button>
-
-                  {selectedPlace.details?.phone && (
-                    <a
-                      href={`tel:${selectedPlace.details.phone}`}
-                      className="p-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition-colors cursor-pointer"
-                      title="Call Office"
-                    >
-                      <Phone className="w-4 h-4" />
-                    </a>
-                  )}
-
-                  {selectedPlace.details?.email && (
-                    <a
-                      href={`mailto:${selectedPlace.details.email}`}
-                      className="p-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition-colors cursor-pointer"
-                      title="Send Email"
-                    >
-                      <Mail className="w-4 h-4" />
-                    </a>
-                  )}
-
-                  {selectedPlace.details?.website && (
-                    <a
-                      href={selectedPlace.details.website}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="p-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition-colors cursor-pointer"
-                      title="Visit Department Website"
-                    >
-                      <Globe className="w-4 h-4" />
-                    </a>
-                  )}
+                  <button onClick={() => setShareTarget({ building: selectedPlace })} title="Share location"><Share2 size={18}/></button>
+                  {selectedPlace.details?.phone && <a href={`tel:${selectedPlace.details.phone}`} title="Call office"><Phone size={18}/></a>}
+                  {selectedPlace.details?.email && <a href={`mailto:${selectedPlace.details.email}`} title="Email office"><Mail size={18}/></a>}
+                  {selectedPlace.details?.website && <a href={selectedPlace.details.website} target="_blank" rel="noreferrer" title="Visit website"><Globe size={18}/></a>}
                 </div>
-
-                {/* REAL-TIME FACILITY PULSE (Operating Schedule) */}
-                {operatingStatus ? (
-                  <div
-                    className={`p-3 rounded-xl border flex flex-col gap-1.5 ${operatingStatus.badgeBg} ${
-                      operatingStatus.status === 'open' || operatingStatus.status === 'open_24_7'
-                        ? 'border-emerald-200/80'
-                        : operatingStatus.status === 'closing_soon' || operatingStatus.status === 'lunch_break'
-                        ? 'border-amber-200/80'
-                        : 'border-rose-200/70'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <Clock className={`w-3.5 h-3.5 ${operatingStatus.badgeColor}`} />
-                        <span className={`text-xs font-black uppercase tracking-wider ${operatingStatus.badgeColor}`}>
-                          {operatingStatus.badgeLabel}
-                        </span>
-                      </div>
-                      <span className="text-[10px] text-slate-500 font-medium">
-                        {operatingStatus.scheduleSummary}
-                      </span>
-                    </div>
-
-                    <p className="text-xs text-slate-700 font-medium">
-                      {operatingStatus.statusDetail}
-                    </p>
-
-                    {/* Meal Schedule breakdown for dining facilities */}
-                    {operatingStatus.schedule?.meals && (
-                      <div className="mt-1 pt-2 border-t border-slate-200/60 grid grid-cols-3 gap-1.5 text-[10px]">
-                        {operatingStatus.schedule.meals.breakfast && (
-                          <div className="bg-white/90 p-1.5 rounded-lg border border-slate-200/60 text-center">
-                            <span className="block text-slate-400 font-bold uppercase text-[9px]">Breakfast</span>
-                            <span className="font-bold text-slate-800">{operatingStatus.schedule.meals.breakfast}</span>
-                          </div>
-                        )}
-                        {operatingStatus.schedule.meals.lunch && (
-                          <div className="bg-white/90 p-1.5 rounded-lg border border-slate-200/60 text-center">
-                            <span className="block text-slate-400 font-bold uppercase text-[9px]">Lunch</span>
-                            <span className="font-bold text-slate-800">{operatingStatus.schedule.meals.lunch}</span>
-                          </div>
-                        )}
-                        {operatingStatus.schedule.meals.dinner && (
-                          <div className="bg-white/90 p-1.5 rounded-lg border border-slate-200/60 text-center">
-                            <span className="block text-slate-400 font-bold uppercase text-[9px]">Dinner</span>
-                            <span className="font-bold text-slate-800">{operatingStatus.schedule.meals.dinner}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
+              </header>
+              {operatingStatus ? (
+                <section className="place-hours">
+                  <div className="flex gap-2 items-center">
+                    <Clock size={16}/>
+                    <strong className={operatingStatus.badgeColor}>{operatingStatus.badgeLabel}</strong>
+                    <span className="ml-auto text-right">{operatingStatus.scheduleSummary}</span>
                   </div>
-                ) : selectedPlace.details?.hours ? (
-                  <div className="flex items-center gap-2 text-xs text-slate-700 bg-emerald-50 text-emerald-800 p-2.5 rounded-xl font-medium border border-emerald-100">
-                    <Clock className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-                    <span>{selectedPlace.details.hours}</span>
-                  </div>
-                ) : null}
-
-                {/* KEY BUILDING FACTS STRIP */}
-                <div className="grid grid-cols-3 gap-2 text-xs bg-slate-50 p-2.5 rounded-xl border border-slate-100 text-center">
-                  <div>
-                    <span className="text-slate-400 block text-[10px] font-bold uppercase">Block</span>
-                    <strong className="text-slate-900 font-extrabold">{selectedPlace.code}</strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block text-[10px] font-bold uppercase">Floors</span>
-                    <strong className="text-slate-900 font-extrabold">
-                      {availableFloors.length > 0 ? `${availableFloors.length} Floors` : 'Single'}
-                    </strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 block text-[10px] font-bold uppercase">Capacity</span>
-                    <strong className="text-slate-900 font-extrabold">
-                      {selectedPlace.details?.totalCapacity ? `${selectedPlace.details.totalCapacity}` : 'Standard'}
-                    </strong>
-                  </div>
-                </div>
-
-                {/* ABOUT THIS FACILITY */}
-                {selectedPlace.details?.description && (
-                  <div>
-                    <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                      About Facility
-                    </h4>
-                    <p className="text-xs text-slate-700 leading-relaxed">
-                      {selectedPlace.details.description}
-                    </p>
-                    {selectedPlace.details?.headOfDepartment && (
-                      <p className="text-[11px] text-slate-500 mt-1.5 font-medium flex items-center gap-1">
-                        <User className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" />
-                        <span>Leadership: <strong className="text-slate-800">{selectedPlace.details.headOfDepartment}</strong></span>
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {/* INTERACTIVE MULTI-FLOOR INDOOR DIRECTORY */}
-                {selectedPlace.rooms && selectedPlace.rooms.length > 0 && (
-                  <div className="flex flex-col gap-2.5 pt-2 border-t border-slate-100">
-                    <div className="flex items-center justify-between">
-                      <h4 className="text-xs font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
-                        <Layers className="w-4 h-4 text-blue-600" />
-                        <span>Indoor Directory</span>
-                      </h4>
-                      <span className="text-[10px] text-blue-700 font-bold bg-blue-50 px-2 py-0.5 rounded-full border border-blue-100">
-                        {selectedPlace.rooms.length} Rooms
-                      </span>
-                    </div>
-
-                    {/* Interactive Floor Switcher Buttons */}
-                    {availableFloors.length > 1 && (
-                      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setActiveFloorFilter('all')}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
-                            activeFloorFilter === 'all'
-                              ? 'bg-slate-900 text-white shadow-xs'
-                              : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
-                          }`}
-                        >
-                          <span>All</span>
-                          <span
-                            className={`text-[9px] px-1.5 py-0.2 rounded-full ${
-                              activeFloorFilter === 'all' ? 'bg-slate-700 text-white' : 'bg-slate-200 text-slate-700'
-                            }`}
-                          >
-                            {selectedPlace.rooms.length}
-                          </span>
+                  <p>{operatingStatus.statusDetail}</p>
+                  {operatingStatus.schedule?.meals && (
+                    <dl>{Object.entries(operatingStatus.schedule.meals).map(([meal,time]) => time && (
+                      <div key={meal}><dt className="capitalize">{meal}</dt><dd>{time}</dd></div>
+                    ))}</dl>
+                  )}
+                </section>
+              ) : selectedPlace.details?.hours && <p>{selectedPlace.details.hours}</p>}
+              {!!selectedPlace.rooms?.length && (
+                <section className="place-rooms">
+                  <h3>Rooms and services <span>{selectedPlace.rooms.length}</span></h3>
+                  <label className="room-filter">
+                    <Search size={17}/>
+                    <input type="search" aria-label="Search rooms and services" placeholder="Find a room or service"
+                      value={roomSearchQuery} onChange={e => setRoomSearchQuery(e.target.value)} />
+                  </label>
+                  {availableFloors.length > 1 && (
+                    <div className="floor-selector">
+                      <button aria-pressed={activeFloorFilter === 'all'} onClick={() => setActiveFloorFilter('all')}>All floors</button>
+                      {availableFloors.map(floor => (
+                        <button key={floor} aria-pressed={activeFloorFilter === floor} onClick={() => setActiveFloorFilter(floor)}>
+                          {floor === 0 ? 'Ground' : `Floor ${floor}`}
                         </button>
-                        {availableFloors.map((floor) => {
-                          const count = selectedPlace.rooms.filter((r) => (r.floor ?? 0) === floor).length;
-                          const label = floor === 0 ? 'G (Ground)' : `Floor ${floor}`;
-                          const isActive = activeFloorFilter === floor;
-                          return (
-                            <button
-                              key={floor}
-                              type="button"
-                              onClick={() => setActiveFloorFilter(floor)}
-                              className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer flex items-center gap-1.5 ${
-                                isActive
-                                  ? 'bg-blue-600 text-white shadow-xs'
-                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
-                              }`}
-                            >
-                              <span>{label}</span>
-                              <span
-                                className={`text-[9px] px-1.5 py-0.2 rounded-full ${
-                                  isActive ? 'bg-blue-800 text-white' : 'bg-slate-200 text-slate-700'
-                                }`}
-                              >
-                                {count}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {/* In-Building Room Search Bar */}
-                    <div className="relative">
-                      <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
-                      <input
-                        type="text"
-                        placeholder="Search rooms, labs, or services..."
-                        value={roomSearchQuery}
-                        onChange={(e) => setRoomSearchQuery(e.target.value)}
-                        className="w-full pl-8 pr-7 py-1.5 bg-slate-50 hover:bg-slate-100/80 focus:bg-white text-xs rounded-lg border border-slate-200 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none transition-all placeholder:text-slate-400 text-slate-800"
-                      />
-                      {roomSearchQuery && (
-                        <button
-                          type="button"
-                          onClick={() => setRoomSearchQuery('')}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Filtered Rooms List */}
-                    {filteredRooms.length === 0 ? (
-                      <div className="p-3.5 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200 text-slate-400 text-xs">
-                        No rooms match the selected floor or search criteria.
-                      </div>
-                    ) : (
-                      <div className="flex flex-col gap-2.5 max-h-64 overflow-y-auto custom-scrollbar pr-1">
-                        {Array.from(roomsByFloor.entries())
-                          .sort(([fA], [fB]) => fA - fB)
-                          .map(([floorNum, rooms]) => (
-                            <div key={floorNum} className="flex flex-col gap-1.5">
-                              <div className="flex items-center gap-1.5">
-                                <span className="px-2 py-0.2 bg-slate-800 text-white rounded text-[9px] font-black uppercase">
-                                  {floorNum === 0 ? 'Ground (G)' : `Floor ${floorNum}`}
-                                </span>
-                                <span className="text-[11px] text-slate-400 font-medium">
-                                  ({rooms.length})
-                                </span>
-                              </div>
-
-                              <div className="flex flex-col gap-1.5">
-                                {rooms.map((room) => (
-                                  <div
-                                    key={room.id}
-                                    className="p-2.5 bg-white hover:bg-blue-50/50 rounded-xl border border-slate-200 transition-colors flex flex-col gap-1 shadow-2xs"
-                                  >
-                                    <div className="flex items-start justify-between gap-2">
-                                      <div className="min-w-0">
-                                        <div className="flex items-center gap-1.5">
-                                          <DoorOpen className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" />
-                                          <span className="font-bold text-slate-900 text-xs truncate">{room.name}</span>
-                                        </div>
-                                        <div className="flex flex-wrap items-center gap-1 mt-1">
-                                          {room.type && (
-                                            <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 px-1.5 py-0.2 rounded capitalize">
-                                              {room.type.replace('_', ' ')}
-                                            </span>
-                                          )}
-                                          {room.capacity && (
-                                            <span className="text-[10px] text-slate-600 bg-slate-100 px-1.5 py-0.2 rounded font-medium flex items-center gap-1">
-                                              <Users className="w-3 h-3 text-slate-400" />
-                                              {room.capacity} seats
-                                            </span>
-                                          )}
-                                        </div>
-                                      </div>
-
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenDirectionsToPlace(selectedPlace, room)}
-                                        className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] rounded-lg transition-colors shadow-2xs flex items-center gap-1 flex-shrink-0 cursor-pointer"
-                                      >
-                                        <Navigation className="w-3.5 h-3.5 fill-white" />
-                                        <span>Directions</span>
-                                      </button>
-                                    </div>
-
-                                    {room.workDescription && (
-                                      <p className="text-[11px] text-slate-600 leading-snug mt-0.5">
-                                        <strong className="text-slate-700">Services: </strong>
-                                        {room.workDescription}
-                                      </p>
-                                    )}
-
-                                    {room.equipment && room.equipment.length > 0 && (
-                                      <div className="flex flex-wrap items-center gap-1 mt-0.5">
-                                        {room.equipment.map((eq, eqIdx) => (
-                                          <span
-                                            key={eqIdx}
-                                            className="text-[9px] bg-amber-50 text-amber-800 border border-amber-200/80 px-1.5 py-0.2 rounded font-medium"
-                                          >
-                                            {eq}
-                                          </span>
-                                        ))}
-                                      </div>
-                                    )}
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* BUILDING FACILITIES & TECH SPECIFICATIONS CHIPS */}
-                {selectedPlace.details?.features && selectedPlace.details.features.length > 0 && (
-                  <div className="pt-2 border-t border-slate-100">
-                    <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                      Building Tech & Facilities
-                    </h4>
-                    <div className="flex flex-wrap gap-1.5 text-xs">
-                      {selectedPlace.details.features.map((feat, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-center gap-1 text-slate-700 font-medium bg-slate-50 px-2.5 py-1 rounded-lg border border-slate-200 text-[11px]"
-                        >
-                          <Check className="w-3 h-3 text-emerald-600 flex-shrink-0" />
-                          <span>{feat}</span>
-                        </div>
                       ))}
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                  {!filteredRooms.length && (
+                    <div role="status" className="py-3">No rooms match these filters.
+                      <button className="text-blue-700 font-semibold px-2" onClick={() => { setRoomSearchQuery(''); setActiveFloorFilter('all'); }}>Clear filters</button>
+                    </div>
+                  )}
+                  {Array.from(roomsByFloor.entries()).sort(([a],[b]) => a-b).map(([floor, rooms]) => (
+                    <div key={floor}>
+                      {activeFloorFilter === 'all' && <h4>{floor === 0 ? 'Ground floor' : `Floor ${floor}`}</h4>}
+                      {rooms.map(room => (
+                        <article key={room.id}>
+                          <div className="flex items-center gap-3 justify-between">
+                            <strong>{room.name}</strong>
+                            <button className="room-route" aria-label={`Directions to ${room.name}`} onClick={() => handleOpenDirectionsToPlace(selectedPlace, room)}>
+                              <CornerUpRight size={17}/> Route
+                            </button>
+                          </div>
+                          <p className="capitalize">{room.type?.replaceAll('_',' ')}{room.capacity ? ` / ${room.capacity} seats` : ''}</p>
+                          {room.workDescription && <p>{room.workDescription}</p>}
+                          <div className="flex items-start justify-between gap-3">
+                            {!!room.equipment?.length && <details><summary>Equipment</summary>{room.equipment.join(', ')}</details>}
+                            <button className="room-route ml-auto" aria-label={`Share room ${room.name}`} onClick={() => setShareTarget({building: selectedPlace, room})}>
+                              <Share2 size={15}/> Share
+                            </button>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  ))}
+                </section>
+              )}
+              {selectedPlace.details && (
+                <section className="place-about">
+                  <h3>About this location</h3>
+                  <p>{selectedPlace.details.description}</p>
+                  {selectedPlace.details.headOfDepartment && <p>Head of department / {selectedPlace.details.headOfDepartment}</p>}
+                  {selectedPlace.details.totalCapacity && <p>Capacity / {selectedPlace.details.totalCapacity}</p>}
+                  {!!selectedPlace.details.features?.length && <p>{selectedPlace.details.features.join(', ')}</p>}
+                  {placeImages.length > 0 && (
+                    <details>
+                      <summary>Location images</summary>
+                      <p>Illustrative images may differ from the building.</p>
+                      {heroImageError ? <p>Image unavailable.</p> : (
+                        <Image unoptimized width={800} height={500} className="h-auto" src={placeImages[activeImageIndex]} alt="Illustrative location photo" onError={() => setHeroImageError(true)} />
+                      )}
+                      {placeImages.length > 1 && (
+                        <div className="flex items-center justify-between">
+                          <button aria-label="Previous image" onClick={() => { setHeroImageError(false); handlePrevImage(); }}><ChevronLeft /></button>
+                          {activeImageIndex + 1} / {placeImages.length}
+                          <button aria-label="Next image" onClick={() => { setHeroImageError(false); handleNextImage(); }}><ChevronRight /></button>
+                        </div>
+                      )}
+                    </details>
+                  )}
+                </section>
+              )}
             </div>
           </div>
         </div>
       )}
 
-
       {/* BOTTOM SHEET ROUTE SUMMARY */}
-      {!isNavigating && isDirectionsMode && routeResult && (
-        <div className="absolute bottom-0 left-0 right-0 md:left-4 md:right-auto md:bottom-4 z-[1000] w-full md:w-[420px] pointer-events-auto transition-all duration-300">
+      {!isNavigating && isDirectionsMode && ready && routeResult && (
+        <div className="campus-route absolute bottom-0 left-0 right-0 md:left-4 md:right-auto md:bottom-4 z-[1000] w-full md:w-[420px] pointer-events-auto transition-all duration-300">
           <div className="bg-white rounded-t-2xl md:rounded-2xl shadow-xl border border-gray-200 p-4 flex flex-col gap-3">
-            <div
-              onClick={() => setIsStepsExpanded(!isStepsExpanded)}
-              className="w-12 h-1 bg-gray-300 hover:bg-blue-500 rounded-full mx-auto cursor-pointer transition-colors"
-              title="Click to toggle steps"
-            />
-
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="flex items-baseline gap-2">
-                  <span className="text-3xl font-black text-emerald-600">
-                    {formatTime(routeResult.estimatedTimeMinutes)}
-                  </span>
-                  <span className="text-sm font-bold text-gray-500">
-                    ({formatDistance(routeResult.totalDistanceMeters)})
-                  </span>
-                </div>
-                <div className="text-xs text-gray-500 font-medium mt-0.5 flex items-center">
-                  {isAccessibleMode ? (
-                    <>
-                      <Accessibility className="w-3.5 h-3.5 text-emerald-600 inline mr-1 flex-shrink-0" />
-                      <span>Accessible ramp path (No stairs)</span>
-                    </>
-                  ) : (
-                    <span>Fastest foot path • ASTU Campus</span>
-                  )}
-                </div>
+            <div className="route-plan">
+              <div className="flex items-center gap-3">
+                <strong>{formatTime(routeResult.estimatedTimeMinutes)}</strong>
+                <span>{formatDistance(routeResult.totalDistanceMeters)}</span>
+                <button className="ml-auto" onClick={handleShareRoute} disabled={destBuilding?.id.startsWith('custom_')} title={destBuilding?.id.startsWith('custom_') ? 'Choose a campus destination to share' : 'Share route'}><QrCode size={20}/></button>
               </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleShareRoute}
-                  className="p-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 rounded-xl transition-all active:scale-95 cursor-pointer border border-slate-200"
-                  title="Share route via QR code or link"
-                  aria-label="Share route via QR code or link"
-                >
-                  <QrCode className="w-4 h-4" />
+              <p>{isAccessibleMode ? 'Avoiding known stairs. Access unverified.' : `Walk from ${startLabel}`}</p>
+              {destRoom && <p>Route ends at the building entrance. {destRoom.name}{destRoom.floor != null ? destRoom.floor === 0 ? ', ground floor' : `, floor ${destRoom.floor}` : ''}</p>}
+              <button className="way-action w-full" onClick={handleStartNavigation}><Navigation size={17}/> Start walk</button>
+              <div className="flex justify-between items-center">
+                <button aria-expanded={isStepsExpanded} onClick={() => setIsStepsExpanded(!isStepsExpanded)}>
+                  {routeResult.steps.length} steps {isStepsExpanded ? <ChevronUp size={16}/> : <ChevronDown size={16}/>}
                 </button>
-
-                <button
-                  onClick={handleStartSimulation}
-                  className="p-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-900 rounded-xl transition-all active:scale-95 cursor-pointer border border-slate-200"
-                  title="Simulate route walk (Preview / presentation test mode)"
-                  aria-label="Simulate route walk"
-                >
-                  <Play className="w-4 h-4 fill-slate-700 text-slate-700" />
-                </button>
-
-                <button
-                  onClick={handleStartNavigation}
-                  className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-blue-500/25 flex items-center gap-2 transition-all active:scale-95 cursor-pointer"
-                  title="Start real-time turn-by-turn navigation"
-                >
-                  <Navigation className="w-4 h-4 fill-white" />
-                  <span>Start</span>
-                </button>
+                <button onClick={handleStartSimulation} aria-label="Preview walk"><Play size={14}/> Preview walk</button>
               </div>
-            </div>
-
-            <div className="border-t border-gray-100 pt-2.5">
-              <button
-                onClick={() => setIsStepsExpanded(!isStepsExpanded)}
-                className={`w-full py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-between transition-all cursor-pointer ${
-                  isStepsExpanded
-                    ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                    : 'bg-gray-100 hover:bg-gray-200 text-gray-800'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <ListOrdered className="w-4 h-4 text-blue-600" />
-                  <span>
-                    {isStepsExpanded ? 'Turn-by-turn Directions' : `View ${routeResult.steps.length} Route Steps`}
-                  </span>
-                </div>
-                <span className="flex items-center gap-1 font-extrabold">
-                  {isStepsExpanded ? (
-                    <>Hide <ChevronUp className="w-4 h-4" /></>
-                  ) : (
-                    <>View <ChevronDown className="w-4 h-4" /></>
-                  )}
-                </span>
-              </button>
-
               {isStepsExpanded && (
-                <div className="max-h-56 overflow-y-auto custom-scrollbar flex flex-col gap-2 mt-2.5 pr-1 border-t border-gray-100 pt-2.5">
-                  {routeResult.steps.map((step, idx) => (
-                    <div
-                      key={idx}
-                      className="flex items-start gap-2.5 text-xs text-gray-700 bg-gray-50 p-2 rounded-lg border border-gray-100"
-                    >
-                      <span className="w-5 h-5 rounded-md bg-blue-600 text-white font-bold text-[10px] flex items-center justify-center flex-shrink-0 mt-0.5 shadow-sm">
-                        {idx + 1}
-                      </span>
-                      <div className="flex-1">
-                        <p className="font-bold text-gray-900">{step.instruction}</p>
-                        <p className="text-[11px] text-gray-500 font-medium mt-0.5">
-                          {formatDistance(step.distanceMeters)}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <ol>{routeResult.steps.map((step, idx) => (
+                  <li key={idx}>{step.instruction} <span>{formatDistance(step.distanceMeters)}</span></li>
+                ))}</ol>
               )}
             </div>
           </div>
@@ -2017,7 +1480,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
 
       {/* ACTIVE NAVIGATION GUIDANCE BAR (Z-INDEX z-[1000]) */}
       {isNavigating && routeResult && (
-        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[1000] w-11/12 max-w-lg pointer-events-auto">
+        <div className="walk-guide absolute bottom-6 left-1/2 -translate-x-1/2 z-[1000] w-11/12 max-w-lg pointer-events-auto">
           <div
             onTouchStart={handleGuidanceTouchStart}
             onTouchEnd={handleGuidanceTouchEnd}
@@ -2029,13 +1492,10 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
             }`}
           >
             {/* Simulation & Real-time Live Status Bar */}
-            <div className="flex items-center justify-between pb-2 border-b border-white/10 text-xs">
+            <div className="flex flex-wrap items-center justify-between pb-2 border-b border-white/10 text-xs">
               {isSimulating ? (
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] md:text-[11px] font-bold uppercase tracking-wider border border-emerald-400/30">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                    Simulating Walk ({simulationSpeed}x)
-                  </span>
+                  <span className="text-sm font-semibold text-emerald-200">Preview</span>
 
                   {/* Play / Pause Toggle */}
                   <button
@@ -2066,14 +1526,14 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                 </div>
               ) : isLiveTracking ? (
                 <div className="flex items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[11px] font-bold uppercase tracking-wider border border-emerald-400/30">
+                  <span className="inline-flex items-center gap-2 text-emerald-200 text-sm font-medium">
                     <Radio className="w-3 h-3 text-emerald-400 animate-pulse" />
                     Live GPS (±{liveLocationAccuracyMeters || 8}m)
                   </span>
                 </div>
               ) : (
-                <span className="text-[11px] text-slate-400 font-bold uppercase tracking-wider">
-                  Turn-by-Turn Navigation
+                <span className="text-sm text-slate-200 font-semibold">
+                  Manual steps
                 </span>
               )}
 
@@ -2115,13 +1575,13 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
                   )}
                 </span>
                 <div>
-                  <h3 className="font-extrabold text-sm md:text-base leading-tight">
+                  <h3 aria-live="polite" className="font-extrabold text-base leading-tight">
                     {currentInstruction}
                   </h3>
                   <p className="text-[11px] text-slate-400 font-medium mt-0.5">
                     {isArrived
                       ? 'You have reached your target destination'
-                      : `Step ${activeNodeIndex + 1} of ${routeResult.steps.length}`}
+                      : destLabel}
                   </p>
                 </div>
               </div>
@@ -2143,11 +1603,10 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
               </span>
 
               <button
-                onClick={handleNextStep}
-                disabled={activeNodeIndex === routeResult.steps.length - 1}
+                onClick={activeNodeIndex === routeResult.steps.length - 1 ? handleStopNavigation : handleNextStep}
                 className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-30 rounded-lg transition-colors font-bold shadow flex items-center gap-1 cursor-pointer"
               >
-                Next <ChevronRight className="w-4 h-4" />
+                {activeNodeIndex === routeResult.steps.length - 1 ? 'Finish' : 'Next'} <ChevronRight className="w-4 h-4" />
               </button>
             </div>
           </div>
@@ -2157,7 +1616,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
       {/* Floating Target GPS Button, Map Type Toggle Switch & AI Assistant FAB with z-[1000] */}
       <div
         style={{ zIndex: 1000 }}
-        className={`absolute right-4 md:right-6 flex flex-col gap-2 pointer-events-auto transition-all duration-300 ease-in-out ${floatingRailPosition}`}
+        className={`map-tools absolute right-4 md:right-6 flex flex-col gap-2 pointer-events-auto transition-all duration-300 ease-in-out ${floatingRailPosition}`}
       >
         {/* Unified Zoom In / Out Controls */}
         <div className="hidden md:flex flex-col bg-white rounded-xl shadow-xl border border-gray-200 overflow-hidden divide-y divide-gray-100">
@@ -2221,6 +1680,8 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
         onClose={() => setIsAIAssistantOpen(false)}
         campusData={campusData}
         onSelectPlace={(building) => {
+          setActiveInput(null);
+          setSearchQuery('');
           setSelectedPlace(building);
           setRecenterTrigger((prev) => prev + 1);
         }}
@@ -2230,15 +1691,7 @@ export default function GoogleMapsUI({ campusData }: GoogleMapsUIProps) {
       />
 
       {/* BUILT-IN QR CODE & LOCATION SHARING MODAL */}
-      <CampusShareModal
-        isOpen={!!shareTarget}
-        onClose={() => setShareTarget(null)}
-        building={shareTarget?.building}
-        room={shareTarget?.room}
-        routeResult={shareTarget?.routeResult}
-        startLabel={shareTarget?.startLabel}
-        destLabel={shareTarget?.destLabel}
-      />
+      {shareTarget && <CampusShareModal target={shareTarget} onClose={() => setShareTarget(null)} />}
     </div>
   );
 }

@@ -149,8 +149,7 @@ export async function POST(req: NextRequest) {
       destination.nodeId,
       campusData,
       {
-        accessibleOnly: body.accessible || false,
-        avoidStairs: body.avoidStairs || false,
+        wheelchairAccessible: Boolean(body.accessible || body.avoidStairs),
       }
     );
 

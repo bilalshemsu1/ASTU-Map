@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import React, { useState, useEffect } from 'react';
 import dynamic from 'next/dynamic';
 import {
@@ -49,6 +50,7 @@ const DigitizeMapClient = dynamic(() => import('./DigitizeMapClient'), {
 
 export default function DigitizePage() {
   const [campus, setCampus] = useState<CampusData>(defaultFallbackData);
+  const [savedCampus, setSavedCampus] = useState(campus);
   const [isLoadingData, setIsLoadingData] = useState(true);
 
   useEffect(() => {
@@ -57,6 +59,7 @@ export default function DigitizePage() {
       .then((data) => {
         if (data && data.nodes) {
           setCampus(data);
+          setSavedCampus(data);
         }
       })
       .catch((err) => console.error('Failed to load campus data:', err))
@@ -168,7 +171,7 @@ export default function DigitizePage() {
 
         setCampus((prev) => {
           const nextNodes = [...prev.nodes, newNode];
-          let nextEdges = [...prev.edges];
+          const nextEdges = [...prev.edges];
 
           if (lastRoadNodeId) {
             nextEdges.push({
@@ -436,12 +439,12 @@ export default function DigitizePage() {
   };
 
   const [autoSave, setAutoSave] = useState(false);
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const hasUnsavedChanges = savedCampus !== campus;
   const [isSaving, setIsSaving] = useState(false);
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
-  const isInitialMount = React.useRef(true);
+
   const latestCampusRef = React.useRef(campus);
-  latestCampusRef.current = campus;
+  React.useLayoutEffect(() => { latestCampusRef.current = campus; }, [campus]);
 
   const saveToDisk = async (dataToSave = latestCampusRef.current) => {
     setIsSaving(true);
@@ -454,7 +457,7 @@ export default function DigitizePage() {
       });
       const result = await res.json();
       if (result.success) {
-        setHasUnsavedChanges(false);
+        setSavedCampus(dataToSave);
         setSaveStatus('Saved to Codebase!');
         setTimeout(() => setSaveStatus(null), 3000);
       } else {
@@ -466,15 +469,6 @@ export default function DigitizePage() {
       setIsSaving(false);
     }
   };
-
-  // Track unsaved changes on campus update
-  React.useEffect(() => {
-    if (isInitialMount.current) {
-      isInitialMount.current = false;
-      return;
-    }
-    setHasUnsavedChanges(true);
-  }, [campus]);
 
   // Periodic auto-save every 1 minute (60,000 ms) when enabled
   React.useEffect(() => {
@@ -500,9 +494,9 @@ export default function DigitizePage() {
   const [isFullScreen, setIsFullScreen] = useState(false);
 
   return (
-    <div className="min-h-screen bg-[#060a12] text-slate-100 p-3 sm:p-5 flex flex-col gap-4 font-sans relative selection:bg-cyan-500/20 selection:text-cyan-200">
+    <div className="studio min-h-dvh bg-[#060a12] text-slate-100 p-3 sm:p-5 flex flex-col gap-4 font-sans relative selection:bg-cyan-500/20 selection:text-cyan-200">
       {/* Top Professional GIS Command Header */}
-      <header className="flex flex-wrap items-center justify-between gap-3.5 bg-slate-900/80 backdrop-blur-md border border-slate-800/90 px-4 sm:px-5 py-3 rounded-2xl shadow-xl relative overflow-hidden">
+      <header className="shrink-0 flex flex-wrap items-center justify-between gap-3.5 bg-slate-900/80 backdrop-blur-md border border-slate-800/90 px-4 sm:px-5 py-3 rounded-2xl shadow-xl relative overflow-hidden">
         {/* Subtle Accent Edge Light */}
         <div className="absolute top-0 left-0 right-0 h-[1px] bg-gradient-to-r from-transparent via-cyan-500/30 to-transparent pointer-events-none" />
 
@@ -513,32 +507,23 @@ export default function DigitizePage() {
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-sm sm:text-base font-semibold tracking-tight text-white">
-                ASTU GIS Cartography Studio
+                ASTU map editor
               </h1>
-              <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded-md bg-slate-800/90 text-slate-300 border border-slate-700/80">
-                v3.2
-              </span>
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-[10px] font-medium text-emerald-400">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                Live Grid
-              </span>
             </div>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Precision Geospatial Node & Walkway Digitizer
-            </p>
+            <p className="text-xs text-slate-300">Entrances, buildings and walking paths</p>
           </div>
         </div>
 
         {/* Action Toolbar */}
         <div className="flex items-center gap-2 flex-wrap">
           {/* Navigator Back Link */}
-          <a
+          <Link
             href="/"
             className="px-3 py-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-slate-700/80 rounded-xl text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5 text-slate-400" />
             <span>Navigator</span>
-          </a>
+          </Link>
 
           <div className="h-4 w-[1px] bg-slate-800 hidden sm:block" />
 
@@ -649,7 +634,7 @@ export default function DigitizePage() {
       </header>
 
       {/* Main Workspace Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div className="studio-grid grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Left Side: Digitizer Studio Controls Panel */}
         <div className="lg:col-span-4 bg-slate-900/70 border border-slate-800/90 rounded-2xl p-4 flex flex-col gap-4 shadow-xl backdrop-blur-sm">
           {/* Active Digitizer Tool Mode Toolbar */}
@@ -713,7 +698,7 @@ export default function DigitizePage() {
                   <button
                     key={m.id}
                     onClick={() => {
-                      setMode(m.id as any);
+                      setMode(m.id as typeof mode);
                       setSelectedSourceNode(null);
                       setLastRoadNodeId(null);
                     }}
@@ -804,7 +789,7 @@ export default function DigitizePage() {
                 <label className="text-[10px] text-slate-400 font-medium">Surface Classification:</label>
                 <select
                   value={roadType}
-                  onChange={(e) => setRoadType(e.target.value as any)}
+                  onChange={(e) => setRoadType(e.target.value as typeof roadType)}
                   className="bg-slate-900 border border-slate-700/80 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500/30 transition-colors"
                 >
                   <option value="paved_walkway">Paved Pedestrian Walkway</option>
@@ -867,7 +852,7 @@ export default function DigitizePage() {
               />
               <select
                 value={newCategory}
-                onChange={(e) => setNewCategory(e.target.value as any)}
+                onChange={(e) => setNewCategory(e.target.value as typeof newCategory)}
                 className="bg-slate-900 border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500/30 transition-colors"
               >
                 <option value="academic">Academic</option>
@@ -1031,7 +1016,7 @@ export default function DigitizePage() {
           className={`bg-slate-900/60 border border-slate-800 rounded-2xl p-1.5 shadow-xl transition-all duration-300 ${
             isFullScreen
               ? 'fixed inset-3 z-50 col-span-12 h-[calc(100vh-1.5rem)] min-h-none ring-2 ring-cyan-500/40 bg-slate-950'
-              : 'lg:col-span-8 min-h-[600px] relative'
+              : 'order-first lg:order-last lg:col-span-8 h-[42dvh] min-h-[260px] lg:h-auto lg:min-h-[600px] relative'
           }`}
         >
           {isFullScreen && (
